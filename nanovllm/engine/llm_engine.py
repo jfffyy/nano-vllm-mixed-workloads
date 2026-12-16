@@ -47,12 +47,17 @@ class LLMEngine:
         self.scheduler.add(seq)
 
     def step(self):
-        seqs, is_prefill = self.scheduler.schedule()
-        num_tokens = sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
-        token_ids = self.model_runner.call("run", seqs, is_prefill)
-        self.scheduler.postprocess(seqs, token_ids, is_prefill)
+        seqs, plan = self.scheduler.schedule()
+        # 分别统计两种阶段的 token 数量
+        prefill = plan.prefill_tokens
+        decode = plan.decode_tokens
+        # 当前执行器暂时不支持混合调度
+        if prefill and decode:
+            raise NotImplementedError("当前执行器还不支持混合批次")
+        token_ids = self.model_runner.call("run", seqs, plan)
+        self.scheduler.postprocess(seqs, token_ids, plan)
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
-        return outputs, num_tokens
+        return outputs, prefill, decode
 
     def is_finished(self):
         return self.scheduler.is_finished()
@@ -72,11 +77,12 @@ class LLMEngine:
         prefill_throughput = decode_throughput = 0.
         while not self.is_finished():
             t = perf_counter()
-            output, num_tokens = self.step()
-            if num_tokens > 0:
-                prefill_throughput = num_tokens / (perf_counter() - t)
-            else:
-                decode_throughput = -num_tokens / (perf_counter() - t)
+            output, prefill, decode = self.step()
+            elapsed = perf_counter() - t
+            if prefill:
+                prefill_throughput = prefill / elapsed
+            if decode:
+                decode_throughput = decode / elapsed
             pbar.set_postfix({
                 "Prefill": f"{int(prefill_throughput)}tok/s",
                 "Decode": f"{int(decode_throughput)}tok/s",

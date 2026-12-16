@@ -54,7 +54,7 @@ def main():
         # 采集 1 步 Prefill
         torch.cuda.synchronize()
         with profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA]) as prof_prefill:
-            _, prefill_tokens = llm.step()
+            _, prefill_tokens, _ = llm.step()
             torch.cuda.synchronize()
         print_profile(prof_prefill, f"Prefill (batch={args.batch_size}, tokens={prefill_tokens})")
 

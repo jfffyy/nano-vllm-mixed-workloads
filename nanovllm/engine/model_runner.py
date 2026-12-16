@@ -11,7 +11,7 @@ from nanovllm.models.models import model_dict
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
-
+from nanovllm.engine.scheduler import StepPlan
 
 class ModelRunner:
 
@@ -100,7 +100,7 @@ class ModelRunner:
         seqs = [Sequence([0] * seq_len) for _ in range(num_seqs)]
         for seq in seqs:
             seq.num_scheduled_tokens = seq_len
-        self.run(seqs, True)
+        self._run(seqs, is_prefill=True, do_sample=True)
         torch.cuda.empty_cache()
 
     def allocate_kv_cache(self):
@@ -232,14 +232,14 @@ class ModelRunner:
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
-    def run(self, seqs: list[Sequence], is_prefill: bool) -> list[int | None] | None:
-        need_sample = []
-        for seq in seqs:
-            cached = seq.num_cached_tokens
-            scheduled = seq.num_scheduled_tokens
-            total = seq.num_tokens
-            need_sample.append(cached + scheduled == total)
-        do_sample = any(need_sample)
+    def run(self, seqs: list[Sequence], plan: StepPlan) -> list[int | None] | None:
+        # 从调度计划中获取本轮执行阶段
+        is_prefill = plan.prefill_tokens > 0
+        # 只要有一个请求需要采样，就执行采样流程
+        do_sample = any(item.needs_sample for item in plan.items)
+        return self._run(seqs, is_prefill, do_sample)
+
+    def _run(self, seqs: list[Sequence], is_prefill: bool, do_sample: bool) -> list[int | None] | None:
         input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
         logits = self.run_model(input_ids, positions, is_prefill, do_sample)
         if do_sample:

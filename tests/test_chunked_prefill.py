@@ -40,7 +40,8 @@ def main():
                 sample_sizes.clear()
                 cached = seq.num_cached_tokens
                 before = seq.num_completion_tokens
-                _, scheduled = llm.step()
+                _, scheduled, decode = llm.step()
+                assert decode == 0, "只生成首个 token 的请求不应进入 Decode"
                 appended = seq.num_completion_tokens - before
                 print(f"C={cached} S={scheduled} N={length} hidden={hidden_shapes} "
                       f"logits={logits_shapes} calls={len(sample_sizes)} "
@@ -50,9 +51,11 @@ def main():
                 assert scheduled == min(CHUNK, length - cached)
                 assert len(hidden_shapes) == 1 and hidden_shapes[0][0] == scheduled
                 if not seq.is_finished:
+                    assert not logits_shapes and not sample_sizes, "中间分块不应执行词表投影或采样"
                     assert seq.num_cached_tokens == cached + scheduled, "KV 进度异常，检查 postprocess"
                     assert appended == 0
                 else:
+                    assert len(logits_shapes) == 1 and sample_sizes == [1]
                     assert cached + scheduled == length and appended == 1
                     assert seq.last_token is not None
             print("output IDs", seq.completion_token_ids)
