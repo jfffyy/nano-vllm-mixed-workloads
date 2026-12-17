@@ -13,6 +13,15 @@ from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
 from nanovllm.engine.scheduler import StepPlan
 
+
+def _graph_batch_sizes(max_bs: int) -> list[int]:
+    """保留小批量和 16 的倍数，最后补齐实际并发上限。"""
+    sizes = [bs for bs in (1, 2, 4, 8) if bs < max_bs]
+    sizes.extend(range(16, max_bs, 16))
+    sizes.append(max_bs)
+    return sizes
+
+
 class ModelRunner:
 
     def __init__(self, config: Config, rank: int, event: Event | list[Event]):
@@ -129,7 +138,7 @@ class ModelRunner:
         block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         return block_tables
 
-    def prepare_prefill(self, seqs: list[Sequence],token_indices: list[int] | None = None):
+    def prepare_prefill(self, seqs: list[Sequence], token_indices: list[int] | None = None):
         input_ids = []
         positions = []
         cu_seqlens_q = [0]
@@ -169,8 +178,13 @@ class ModelRunner:
         cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        token_indices = torch.tensor(token_indices, dtype=torch.long, pin_memory=True).cuda(non_blocking=True) if token_indices is not None else None
-        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables, sample_token_indices=token_indices)
+        sample_token_indices = None
+        if token_indices is not None:
+            sample_token_indices = torch.tensor(token_indices, dtype=torch.long, pin_memory=True).cuda(non_blocking=True)
+        set_context(
+            True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping,
+            block_tables=block_tables, sample_token_indices=sample_token_indices,
+        )
         return input_ids, positions
 
     def prepare_decode(self, seqs: list[Sequence]):
@@ -234,34 +248,43 @@ class ModelRunner:
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
     def run(self, seqs: list[Sequence], plan: StepPlan) -> list[int | None] | None:
-        # 从调度计划中获取本轮执行阶段
+        # 混合批次使用变长 Prefill 路径，只有纯 Decode 可以回放计算图。
         is_prefill = plan.prefill_tokens > 0
         seq_indices, token_indices = plan.get_sample_indices()
-        # 只要有一个请求需要采样，就执行采样流程
         do_sample = bool(seq_indices)
-        return self._run(seqs, is_prefill, do_sample,seq_indices=seq_indices, token_indices=token_indices)
+        return self._run(seqs, is_prefill, do_sample, seq_indices=seq_indices, token_indices=token_indices)
 
-    def _run(self, seqs: list[Sequence], is_prefill: bool, do_sample: bool, seq_indices: list[int]|None = None, token_indices: list[int]|None = None) -> list[int | None] | None:
-        if is_prefill:
-            input_ids, positions = self.prepare_prefill(seqs, token_indices)
-        else:
-            input_ids, positions = self.prepare_decode(seqs)
-        logits = self.run_model(input_ids, positions, is_prefill, do_sample)
-        if do_sample:
-            if self.rank == 0:
-                indics = range(len(seqs)) if seq_indices is None else seq_indices
-                sample_seqs = [seqs[i] for i in indics]
-                sample_args = self.prepare_sample(sample_seqs)
-                sampled_ids = self.sampler(logits, *sample_args).tolist()
-                token_ids = [None] * len(seqs)
-                for i,token_id in zip(indics, sampled_ids,strict=True):
-                    token_ids[i] = token_id
+    def _run(
+        self,
+        seqs: list[Sequence],
+        is_prefill: bool,
+        do_sample: bool,
+        seq_indices: list[int] | None = None,
+        token_indices: list[int] | None = None,
+    ) -> list[int | None] | None:
+        try:
+            if is_prefill:
+                input_ids, positions = self.prepare_prefill(seqs, token_indices)
             else:
-                token_ids = None
-        else:
-            token_ids = [None] * len(seqs)
-        reset_context()
-        return token_ids
+                input_ids, positions = self.prepare_decode(seqs)
+
+            logits = self.run_model(input_ids, positions, is_prefill, do_sample)
+            if not do_sample:
+                return [None] * len(seqs)
+            if self.rank != 0:
+                return None
+
+            # 预热没有调度计划。正常推理按相同的请求顺序取采样参数并回填结果。
+            indices = range(len(seqs)) if seq_indices is None else seq_indices
+            sample_seqs = [seqs[i] for i in indices]
+            sample_args = self.prepare_sample(sample_seqs)
+            sampled_ids = self.sampler(logits, *sample_args).tolist()
+            token_ids: list[int | None] = [None] * len(seqs)
+            for i, token_id in zip(indices, sampled_ids, strict=True):
+                token_ids[i] = token_id
+            return token_ids
+        finally:
+            reset_context()
 
     @torch.inference_mode()
     def capture_cudagraph(self):
@@ -275,7 +298,7 @@ class ModelRunner:
         context_lens = torch.zeros(max_bs, dtype=torch.int32)
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32)
         outputs = torch.zeros(max_bs, hf_config.hidden_size)
-        self.graph_bs = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
+        self.graph_bs = _graph_batch_sizes(max_bs)
         self.graphs = {}
         self.graph_pool = None
 

@@ -1,6 +1,6 @@
 # 单卡长短请求实验
 
-[返回首页](../README.md) · [双请求回放](#replay) · [采样对照](#sampling) · [在线负载](#online)
+[返回首页](../README.md) · [双请求回放](#replay) · [采样对照](#sampling) · [在线负载](#online) · [配对复测](#paired)
 
 在仓库根目录执行命令，先按 [README](../README.md) 准备环境并将 `MODEL` 设置为 Qwen3-0.6B 的绝对路径。对照命令通过 `git archive` 在临时目录展开固定提交，保留当前工作区。需要完整的 Git 历史。
 
@@ -8,7 +8,7 @@
 |---|---|
 | 硬件与系统 | 单张 RTX 5070 Ti，WSL2 |
 | 软件 | Python 3.12.3，PyTorch 2.8.0+cu128，Triton 3.4.0，FlashAttention 2.8.3，Transformers 4.57.6 |
-| 模型执行 | Qwen3-0.6B，单卡，关闭 CUDA Graph |
+| 模型执行 | Qwen3-0.6B，单卡。前两节关闭 CUDA Graph，后两节按组设置 |
 | 调度配置 | 每轮最多 512 个 token、8 条请求，最大序列长度 4,096，显存利用率参数 0.5 |
 
 <a id="replay"></a>
@@ -55,7 +55,9 @@ PY
 5 2 1
 ```
 
-第 1～4 轮，A 的累计输出一直为 1。原版 [Scheduler.schedule](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine/scheduler.py) 选到 Prefill 请求后就返回，Decode 队列只能等待。首页的混合调度行是按每轮 512 个位置推算的目标。实际每轮耗时会随批次构成变化，轮次差不能直接换算成毫秒。
+第 1～4 轮，A 的累计输出一直为 1。原版 [Scheduler.schedule](https://github.com/GeeeekExplorer/nano-vllm/blob/bb823b3e06983d71485a8e1f23715ebd87d98ef8/nanovllm/engine/scheduler.py) 选到 Prefill 请求后就返回，Decode 队列只能等待。
+
+要复现首页的混合调度行，在当前仓库根目录直接运行上面从 `python - <<'PY'` 到 `PY` 的部分，构造 `LLM` 时加上 `decode_first=True`。本机实测 A 在 B 到达后第 1 轮完成，B 的 5 轮输入量依次为 511、512、512、512、1。每轮耗时随批次构成变化，轮次差不能直接换算成毫秒。
 
 <a id="sampling"></a>
 ## 2. 哪些预测会被丢弃
@@ -97,15 +99,18 @@ flowchart LR
     A[请求入队] --> B[调度器生成 StepPlan]
     B --> C[模型前向并写入 KV]
     C --> D{本轮有请求需要采样吗}
-    D -->|有| E[词表投影与采样]
+    D -->|有| E[仅投影需要采样的行并按请求位置回填]
     D -->|无| F[更新 KV 进度]
     E --> F
     F --> G[返回已完成请求和本轮统计]
 ```
 
 ```bash
-python tests/test_decode_budget.py
-python bench_online.py --output run.json
+python -m unittest discover -s tests
+python bench_online.py --output .cache/eager.json
+python bench_online.py --decode-first --output .cache/eager-mixed.json
+python bench_online.py --cuda-graph --output .cache/default.json
+python bench_online.py --cuda-graph --decode-first --output .cache/mixed.json
 ```
 
 脚本先预热，再按计划到达时间回放。A、B、C 输入分别为 64、2,048、64 个 token，输出长度固定为 64、16、64。默认依次在 0、10、20 ms 到达，加上 `--simultaneous` 可让三条请求同时到达。
@@ -114,4 +119,70 @@ python bench_online.py --output run.json
 - `steps` 保存每轮 Prefill 和 Decode 的 token 数、空闲块数与抢占记录，可以用来定位生成停顿。
 - `summary` 汇总 3 条请求的 144 个输出 token 和 141 个 ITL 样本。输出吞吐量用总输出数除以从首次计划到达到最后完成的秒数。
 
-时间戳取自本地引擎的每轮返回时刻，不含 HTTP 传输或客户端渲染。这个三请求样例用于检查记录是否完整。评估尾延迟还需要重复实验，并对长短请求分别统计。
+时间戳取自本地引擎的每轮返回时刻，不含 HTTP 传输或客户端渲染。脚本默认使用 Eager 和 Prefill 优先调度。`--decode-first` 开启混合调度，`--cuda-graph` 允许纯 Decode 批次回放计算图。两个开关可以独立使用。
+
+### 四组对照
+
+四组均使用当前开发版，按上述顺序在独立进程中运行。每组预热后测 5 次，每次都用新调度器避免命中前缀缓存。命令行每次生成一份报告。下表取每组各项指标的中位数，时间单位为 ms。
+
+| 调度 | 纯 Decode | A 最长间隔 | B 的 TTFT | 平均 TPOT | ITL P99 | 输出 token/s |
+|---|---|---:|---:|---:|---:|---:|
+| 默认 | Eager | 86.86 | 71.68 | 17.64 | 43.83 | 118.93 |
+| 混合 | Eager | 51.02 | 100.28 | 23.47 | 49.90 | 85.65 |
+| 默认 | CUDA Graph | 89.91 | 77.93 | 4.12 | 11.26 | 484.52 |
+| 混合 | CUDA Graph | 49.96 | 171.56 | 4.84 | 36.37 | 338.55 |
+
+A 最长间隔取首个短请求的 63 次 ITL 中的最大值。每次先对三个请求的 TPOT 取平均，再对全部 141 个间隔计算 ITL P99。只有一次特别长的停顿时，P99 可能看不出它对 A 的影响。
+
+<a id="paired"></a>
+## 4. 在同一进程中配对复测
+
+为减少启动和测试顺序的影响，复用同一份权重和计算图，每对交替先后顺序。下面的脚本读取第 3 节的 `.cache/default.json`，保留相同输入与计划到达时间。先预热两对，再测十对。
+
+```bash
+python - <<'PY'
+import json
+from pathlib import Path
+from statistics import median
+
+import torch
+from bench_online import run_requests
+from nanovllm import LLM, SamplingParams
+from nanovllm.engine.scheduler import Scheduler
+
+source = json.loads(Path(".cache/default.json").read_text(encoding="utf-8"))
+assert not source["config"]["enforce_eager"]
+llm = LLM(source["model"], **source["config"])
+requests = source["requests"]
+prompts = [r["prompt_ids"] for r in requests]
+arrivals = [r["arrival_ms"] for r in requests]
+params = [SamplingParams(temperature=0, max_tokens=r["max_tokens"], ignore_eos=True) for r in requests]
+stats = {False: [], True: []}
+for i in range(12):
+    for mixed in ((False, True) if i % 2 == 0 else (True, False)):
+        assert llm.is_finished()
+        llm.decode_first = mixed
+        llm.scheduler = Scheduler(llm.model_runner.config)
+        torch.cuda.synchronize()
+        report = run_requests(llm, prompts, params, arrivals)
+        rows = report["requests"]
+        assert [r["token_ids"] for r in rows] == [r["token_ids"] for r in requests]
+        assert sum(s["prefill_tokens"] for s in report["steps"]) == 2176
+        if i >= 2:
+            stats[mixed].append((max(rows[0]["itl"]), rows[1]["ttft"], report["summary"]["throughput_tok_s"]))
+
+for mixed, samples in stats.items():
+    print("decode_first", mixed, "A 最大 ITL、B TTFT、输出吞吐量", *map(median, zip(*samples)))
+PY
+```
+
+| 调度 | A 最长间隔中位数 | B 首 token 延迟中位数 | 输出吞吐量中位数 |
+|---|---:|---:|---:|
+| 默认 | 75.91 ms | 63.02 ms | 463.70 token/s |
+| 混合 | 30.24 ms | 109.46 ms | 432.09 token/s |
+
+这 10 对中，A 的最长停顿全部缩短，B 的首 token 延迟有 9 对增加，吞吐量有 7 对下降。两种策略都执行了 63 步纯 Decode。单独记录图回放时，两组均命中 63 次。
+
+差异集中在第 2～6 步。默认调度用 4 步处理 B，再用 1 步处理 C。混合调度前 4 步各为 A 留出 1 个位置，第 6 步处理 A 的 Decode、B 剩余的 4 个输入和 C 的 64 个输入。这 5 步的累计耗时中位数从 71.85 ms 增至 95.25 ms。仅凭步骤耗时还无法把增量归因于某个算子。这组结果只覆盖上述三请求负载。
+
+整理代码后用上方脚本再次回放 10 对。A 的最长间隔中位数从 109.31 ms 降至 35.98 ms，B 的首 token 延迟中位数从 97.10 ms 增至 120.33 ms，输出吞吐量中位数从 402.72 增至 411.04 token/s。两轮的吞吐量变化方向不同，因此暂不据此判断吞吐量是否改善。

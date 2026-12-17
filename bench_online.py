@@ -169,6 +169,8 @@ def main():
     parser.add_argument("--model-path", default=os.getenv("MODEL", "/mnt/d/sdxx/models/Qwen3-0.6B"))
     parser.add_argument("--simultaneous", action="store_true", help="让全部请求在 0 ms 到达")
     parser.add_argument("--output", type=Path, help="保存每步记录、各请求时间戳和统计结果到 JSON")
+    parser.add_argument("--decode-first", action="store_true", help="优先调度 Decode，用剩余预算执行 Prefill")
+    parser.add_argument("--cuda-graph", action="store_true", help="为纯 Decode 批次启用 CUDA Graph")
     args = parser.parse_args()
 
     # A、B、C 分别为短、长、短请求。不同的首 token 避免意外命中前缀缓存。
@@ -179,8 +181,14 @@ def main():
     def make_prompts(offset):
         return [list(range(offset + i, offset + i + length)) for i, length in enumerate(lengths)]
 
-    config = dict(max_model_len=4096, max_num_batched_tokens=512, max_num_seqs=8,
-                  gpu_memory_utilization=0.5, enforce_eager=True)
+    config = dict(
+        max_model_len=4096,
+        max_num_batched_tokens=512,
+        max_num_seqs=8,
+        gpu_memory_utilization=0.5,
+        decode_first=args.decode_first,
+        enforce_eager=not args.cuda_graph,
+    )
     llm = LLM(args.model_path, **config)
     run_requests(llm, make_prompts(8000), params, arrivals)  # 预热，排除首次编译的主要开销
     prompts = make_prompts(1000)
