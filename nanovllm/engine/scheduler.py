@@ -44,6 +44,20 @@ class StepPlan:
         """本轮调度的 token 总数。"""
         return self.decode_tokens + self.prefill_tokens
 
+    def get_sample_indices(self) -> tuple[list[int], list[int]]:
+        """获取需要采样的请求索引和对应的隐藏状态行索引。"""
+        seq_indices = []
+        token_indices = []
+        offset = 0
+
+        for i, item in enumerate(self.items):
+            offset += item.count
+
+            if item.needs_sample:
+                seq_indices.append(i)
+                token_indices.append(offset - 1)
+
+        return seq_indices, token_indices
 
 class Scheduler:
 

@@ -129,7 +129,7 @@ class ModelRunner:
         block_tables = torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         return block_tables
 
-    def prepare_prefill(self, seqs: list[Sequence]):
+    def prepare_prefill(self, seqs: list[Sequence],token_indices: list[int] | None = None):
         input_ids = []
         positions = []
         cu_seqlens_q = [0]
@@ -169,7 +169,8 @@ class ModelRunner:
         cu_seqlens_q = torch.tensor(cu_seqlens_q, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         cu_seqlens_k = torch.tensor(cu_seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
         slot_mapping = torch.tensor(slot_mapping, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
-        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables)
+        token_indices = torch.tensor(token_indices, dtype=torch.long, pin_memory=True).cuda(non_blocking=True) if token_indices is not None else None
+        set_context(True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping, None, block_tables, sample_token_indices=token_indices)
         return input_ids, positions
 
     def prepare_decode(self, seqs: list[Sequence]):
@@ -235,17 +236,26 @@ class ModelRunner:
     def run(self, seqs: list[Sequence], plan: StepPlan) -> list[int | None] | None:
         # 从调度计划中获取本轮执行阶段
         is_prefill = plan.prefill_tokens > 0
+        seq_indices, token_indices = plan.get_sample_indices()
         # 只要有一个请求需要采样，就执行采样流程
-        do_sample = any(item.needs_sample for item in plan.items)
-        return self._run(seqs, is_prefill, do_sample)
+        do_sample = bool(seq_indices)
+        return self._run(seqs, is_prefill, do_sample,seq_indices=seq_indices, token_indices=token_indices)
 
-    def _run(self, seqs: list[Sequence], is_prefill: bool, do_sample: bool) -> list[int | None] | None:
-        input_ids, positions = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
+    def _run(self, seqs: list[Sequence], is_prefill: bool, do_sample: bool, seq_indices: list[int]|None = None, token_indices: list[int]|None = None) -> list[int | None] | None:
+        if is_prefill:
+            input_ids, positions = self.prepare_prefill(seqs, token_indices)
+        else:
+            input_ids, positions = self.prepare_decode(seqs)
         logits = self.run_model(input_ids, positions, is_prefill, do_sample)
         if do_sample:
             if self.rank == 0:
-                sample_args = self.prepare_sample(seqs)
-                token_ids = self.sampler(logits, *sample_args).tolist()
+                indics = range(len(seqs)) if seq_indices is None else seq_indices
+                sample_seqs = [seqs[i] for i in indics]
+                sample_args = self.prepare_sample(sample_seqs)
+                sampled_ids = self.sampler(logits, *sample_args).tolist()
+                token_ids = [None] * len(seqs)
+                for i,token_id in zip(indics, sampled_ids,strict=True):
+                    token_ids[i] = token_id
             else:
                 token_ids = None
         else:

@@ -18,6 +18,7 @@ class LLMEngine:
         config_fields = {field.name for field in fields(Config)}
         config_kwargs = {k: v for k, v in kwargs.items() if k in config_fields}
         config = Config(model, **config_kwargs)
+        self.decode_first = config.decode_first
         Sequence.block_size = config.kvcache_block_size
         self.ps = []
         self.events = []
@@ -47,13 +48,12 @@ class LLMEngine:
         self.scheduler.add(seq)
 
     def step(self):
-        seqs, plan = self.scheduler.schedule()
+        seqs, plan = self.scheduler.schedule(
+            decode_first=self.decode_first
+        )
         # 分别统计两种阶段的 token 数量
         prefill = plan.prefill_tokens
         decode = plan.decode_tokens
-        # 当前执行器暂时不支持混合调度
-        if prefill and decode:
-            raise NotImplementedError("当前执行器还不支持混合批次")
         token_ids = self.model_runner.call("run", seqs, plan)
         self.scheduler.postprocess(seqs, token_ids, plan)
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
