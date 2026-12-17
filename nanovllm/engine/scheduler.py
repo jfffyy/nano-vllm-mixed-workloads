@@ -1,9 +1,10 @@
 from collections import deque
+from dataclasses import dataclass
 
 from nanovllm.config import Config
-from nanovllm.engine.sequence import Sequence, SequenceStatus
 from nanovllm.engine.block_manager import BlockManager
-from dataclasses import dataclass
+from nanovllm.engine.sequence import Sequence, SequenceStatus
+
 
 @dataclass(frozen=True)
 class StepItem:
@@ -14,6 +15,7 @@ class StepItem:
     count: int          # 本轮计算的 token 数量
     is_decode: bool     # 是否属于 Decode 阶段
     needs_sample: bool  # 本轮结束后是否需要采样
+
 
 @dataclass(frozen=True)
 class StepPlan:
@@ -42,6 +44,7 @@ class StepPlan:
         """本轮调度的 token 总数。"""
         return self.decode_tokens + self.prefill_tokens
 
+
 class Scheduler:
 
     def __init__(self, config: Config):
@@ -52,6 +55,7 @@ class Scheduler:
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
+        self.max_skips = 3
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -87,24 +91,83 @@ class Scheduler:
         assert len(plan.items) <= self.max_num_seqs, "超过最大请求数量"
         return plan
 
-    def schedule(self) -> tuple[list[Sequence], StepPlan]:
+    def schedule(self, *, decode_first: bool = False) -> tuple[list[Sequence], StepPlan]:
+        """默认优先处理 Prefill。Decode 优先模式可在同一计划中安排两种任务。"""
+        if self.is_finished():
+            raise RuntimeError("调度队列为空")
+        if self.max_num_batched_tokens < 1 or self.max_num_seqs < 1:
+            raise ValueError("Token 预算和最大并发数必须大于 0")
+
+        if decode_first:
+            scheduled_seqs = self._schedule_decode(protect_prefill=True)
+            num_decode = len(scheduled_seqs)
+            token_budget = self.max_num_batched_tokens - num_decode
+            seq_budget = self.max_num_seqs - num_decode
+            if token_budget > 0 and seq_budget > 0:
+                prefill_seqs = self._schedule_prefill(
+                    token_budget, seq_budget, allow_partial_after_first=True, skip_blocked=True,
+                )
+                scheduled_seqs.extend(prefill_seqs)
+            elif self.waiting:
+                # Decode 用完本轮预算时，队首也在等待，但不会进入 Prefill 循环。
+                self.waiting[0].num_skipped += 1
+        else:
+            scheduled_seqs = self._schedule_prefill(
+                self.max_num_batched_tokens,
+                self.max_num_seqs,
+            )
+            if not scheduled_seqs:
+                scheduled_seqs = self._schedule_decode()
+
+        if not scheduled_seqs:
+            total = len(self.block_manager.blocks)
+            if self.waiting and self.waiting[0].num_blocks > total:
+                seq = self.waiting[0]
+                raise RuntimeError(
+                    f"请求 {seq.seq_id} 需要 {seq.num_blocks} 个 KV 块，缓存池只有 {total} 个"
+                )
+            raise RuntimeError(
+                f"本轮无法调度，可用 KV 块 {len(self.block_manager.free_block_ids)}/{total}，"
+                f"Token 预算 {self.max_num_batched_tokens}，并发上限 {self.max_num_seqs}"
+            )
+        return scheduled_seqs, self._build_plan(scheduled_seqs)
+
+    def _schedule_prefill(
+        self,
+        token_budget: int,
+        seq_budget: int,
+        *,
+        allow_partial_after_first: bool = False,
+        skip_blocked: bool = False,
+    ) -> list[Sequence]:
         scheduled_seqs = []
         num_batched_tokens = 0
+        skipped: deque[Sequence] = deque()
 
-        # prefill
-        while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
+        while self.waiting and len(scheduled_seqs) < seq_budget:
             seq = self.waiting[0]
-            remaining = self.max_num_batched_tokens - num_batched_tokens
-            if remaining == 0:
+            remaining = token_budget - num_batched_tokens
+            if remaining <= 0:
                 break
             if not seq.block_table:
                 num_cached_blocks = self.block_manager.can_allocate(seq)
                 if num_cached_blocks == -1:
-                    break
+                    if not skip_blocked:
+                        break
+                    # 暂缓接纳新请求，等正在运行的请求释放 KV。
+                    if (
+                        seq.num_skipped >= self.max_skips
+                        and self.running
+                        and seq.num_blocks <= len(self.block_manager.blocks)
+                    ):
+                        break
+                    seq.num_skipped += 1
+                    skipped.append(self.waiting.popleft())
+                    continue
                 num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
             else:
                 num_tokens = seq.num_tokens - seq.num_cached_tokens
-            if remaining < num_tokens and scheduled_seqs:  # only allow chunked prefill for the first seq
+            if not allow_partial_after_first and scheduled_seqs and remaining < num_tokens:
                 break
             if not seq.block_table:
                 self.block_manager.allocate(seq, num_cached_blocks)
@@ -114,14 +177,24 @@ class Scheduler:
                 seq.status = SequenceStatus.RUNNING
                 self.waiting.popleft()
                 self.running.append(seq)
+            seq.num_skipped = 0
             scheduled_seqs.append(seq)
+        self.waiting.extendleft(reversed(skipped))
+        return scheduled_seqs
 
-        if scheduled_seqs:
-            return scheduled_seqs, self._build_plan(scheduled_seqs)
-
-        # 纯 Decode 批次中，每个请求占用 1 个 token 的预算。
+    def _schedule_decode(self, *, protect_prefill: bool = False) -> list[Sequence]:
+        """选择本轮需要执行 Decode 的请求。"""
+        scheduled_seqs = []
+        # 每个 Decode 请求占用一个 token 和一个并发名额。
         decode_limit = min(self.max_num_seqs, self.max_num_batched_tokens)
         while self.running and len(scheduled_seqs) < decode_limit:
+            # 前面的 Decode 可能分配了新块，留出最后一个位置前要再看 KV 是否够用。
+            if protect_prefill and self.waiting and len(scheduled_seqs) == decode_limit - 1:
+                head = self.waiting[0]
+                if head.num_skipped >= self.max_skips and (
+                    head.block_table or self.block_manager.can_allocate(head) != -1
+                ):
+                    break
             seq = self.running.popleft()
             while not self.block_manager.can_append(seq):
                 if self.running:
@@ -134,9 +207,8 @@ class Scheduler:
                 seq.is_prefill = False
                 self.block_manager.may_append(seq)
                 scheduled_seqs.append(seq)
-        assert scheduled_seqs
         self.running.extendleft(reversed(scheduled_seqs))
-        return scheduled_seqs, self._build_plan(scheduled_seqs)
+        return scheduled_seqs
 
     def preempt(self, seq: Sequence):
         seq.status = SequenceStatus.WAITING

@@ -31,6 +31,7 @@ class Sequence:
         self.top_p = sampling_params.top_p
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
+        self.num_skipped = 0  # 因 KV 不足或队首遇到 Decode 占满预算而被跳过的次数
 
     def __len__(self):
         return self.num_tokens
