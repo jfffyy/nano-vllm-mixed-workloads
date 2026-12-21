@@ -64,6 +64,7 @@ class Scheduler:
     def __init__(self, config: Config):
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
+        self.enable_kv_reservation = config.enable_kv_reservation
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
@@ -117,9 +118,18 @@ class Scheduler:
             num_decode = len(scheduled_seqs)
             token_budget = self.max_num_batched_tokens - num_decode
             seq_budget = self.max_num_seqs - num_decode
-            if token_budget > 0 and seq_budget > 0:
+            # 本轮 Decode 已按需分配块。只有准备接纳 Prefill 时才需要考虑下一轮。
+            if self.waiting and token_budget > 0 and seq_budget > 0:
+                reserved_blocks = 0
+                if self.enable_kv_reservation:
+                    reserved_blocks = sum(
+                        self.block_manager.need_reserve(seq) for seq in scheduled_seqs
+                    )
                 prefill_seqs = self._schedule_prefill(
-                    token_budget, seq_budget, allow_partial_after_first=True, skip_blocked=True,
+                    token_budget, seq_budget,
+                    allow_partial_after_first=True,
+                    skip_blocked=True,
+                    reserved_blocks=reserved_blocks,
                 )
                 scheduled_seqs.extend(prefill_seqs)
             elif self.waiting:
@@ -153,6 +163,7 @@ class Scheduler:
         *,
         allow_partial_after_first: bool = False,
         skip_blocked: bool = False,
+        reserved_blocks: int = 0,
     ) -> list[Sequence]:
         scheduled_seqs = []
         num_batched_tokens = 0
@@ -164,7 +175,9 @@ class Scheduler:
             if remaining <= 0:
                 break
             if not seq.block_table:
-                num_cached_blocks = self.block_manager.can_allocate(seq)
+                num_cached_blocks = self.block_manager.can_allocate(
+                    seq, reserved_blocks=reserved_blocks, remaining=remaining,
+                )
                 if num_cached_blocks == -1:
                     if not skip_blocked:
                         break

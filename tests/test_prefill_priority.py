@@ -12,10 +12,12 @@ from nanovllm.engine.sequence import Sequence
 from nanovllm.sampling_params import SamplingParams
 
 
-def make_scheduler(budget: int = 512, max_seqs: int = 8, blocks: int = 16) -> Scheduler:
+def make_scheduler(
+    budget: int = 512, max_seqs: int = 8, blocks: int = 16, *, enable_kv_reservation: bool = False,
+) -> Scheduler:
     with patch.object(Config, "__post_init__", return_value=None):
         config = Config(model="", max_num_seqs=max_seqs, max_num_batched_tokens=budget,
-                        num_kvcache_blocks=blocks)
+                        num_kvcache_blocks=blocks, enable_kv_reservation=enable_kv_reservation)
     return Scheduler(config)
 
 
@@ -146,6 +148,129 @@ class PrefillPriorityTest(unittest.TestCase):
             *[[("B", "prefill", 512)] for _ in range(4)],
             [("A", "decode", 1)],
         ])
+
+
+class KVReservationTest(unittest.TestCase):
+    @staticmethod
+    def step(scheduler):
+        seqs, plan = scheduler.schedule(decode_first=True)
+        tokens = [42 if item.needs_sample else None for item in plan.items]
+        scheduler.postprocess(seqs, tokens, plan)
+        return seqs, plan
+
+    def test_decode_crosses_block_with_empty_waiting_queue(self):
+        scheduler = make_scheduler(blocks=2, enable_kv_reservation=True)
+        pool = scheduler.block_manager
+        a = Sequence([1] * 255, SamplingParams(max_tokens=3, ignore_eos=True))
+        scheduler.add(a)
+        self.step(scheduler)
+        self.assertFalse(scheduler.waiting)
+        self.assertEqual(list(scheduler.running), [a])
+        self.assertTrue(pool.need_reserve(a))
+
+        # 没有新请求争用块，A 仍能写满第一块并在下一步分配第二块。
+        with patch.object(pool, "need_reserve", wraps=pool.need_reserve) as reserve:
+            for blocks in (1, 2):
+                seqs, plan = scheduler.schedule(decode_first=True)
+                self.assertEqual((plan.decode_tokens, plan.prefill_tokens), (1, 0))
+                self.assertEqual(len(a.block_table), blocks)
+                scheduler.postprocess(seqs, [42], plan)
+            reserve.assert_not_called()
+        self.assertTrue(scheduler.is_finished())
+        self.assertEqual(len(pool.free_block_ids), 2)
+
+    def test_reservation_avoids_preemption_when_capacity_is_tight(self):
+        for blocks, enabled, admit_b, preemptions in (
+            (3, False, True, 1),
+            (3, True, False, 0),
+            (4, True, True, 0),
+        ):
+            with self.subTest(blocks=blocks, enabled=enabled):
+                scheduler = make_scheduler(blocks=blocks, enable_kv_reservation=enabled)
+                params = SamplingParams(max_tokens=3, ignore_eos=True)
+                a, b = Sequence([1] * 255, params), Sequence([2] * 257, params)
+                scheduler.add(a)
+                self.step(scheduler)
+                scheduler.add(b)
+                with patch.object(scheduler, "preempt", wraps=scheduler.preempt) as preempt:
+                    seqs, _ = self.step(scheduler)
+                    self.assertEqual(seqs, [a, b] if admit_b else [a])
+                    self.assertEqual(len(b.block_table), 2 if admit_b else 0)
+                    for _ in range(4):
+                        if scheduler.is_finished():
+                            break
+                        self.step(scheduler)
+                    self.assertEqual(preempt.call_count, preemptions)
+                self.assertTrue(scheduler.is_finished())
+                self.assertEqual((a.num_completion_tokens, b.num_completion_tokens), (3, 3))
+                self.assertEqual(len(scheduler.block_manager.free_block_ids), blocks)
+
+    def test_borrowing_requires_immediate_completion_and_enough_free_blocks(self):
+        # A 占用一个 token 预算。B 只生成一次，能否借块还取决于未缓存的输入长度。
+        for blocks, budget, warm, expected_prefill in (
+            (3, 258, False, 257),  # 恰好读完
+            (3, 257, False, 0),    # 差一个 token，不能借
+            (3, 257, True, 1),     # 命中 256 个 token，只需读最后一个
+            (2, 258, False, 0),    # 实际只剩一块，无法容纳 B
+        ):
+            with self.subTest(blocks=blocks, budget=budget, warm=warm):
+                scheduler = make_scheduler(budget=budget, blocks=blocks, enable_kv_reservation=True)
+                short = SamplingParams(max_tokens=1, ignore_eos=True)
+                if warm:
+                    scheduler.add(Sequence([2] * 256, short))
+                    self.step(scheduler)
+                a = Sequence([1] * 255, SamplingParams(max_tokens=3, ignore_eos=True))
+                b = Sequence([2] * 257, short)
+                scheduler.add(a)
+                self.step(scheduler)
+                scheduler.add(b)
+                _, plan = self.step(scheduler)
+                self.assertEqual(plan.prefill_tokens, expected_prefill)
+                self.assertEqual(b.is_finished, bool(expected_prefill))
+                self.assertFalse(b.block_table)
+                self.assertEqual(len(scheduler.block_manager.free_block_ids), blocks - 1)
+                # 不论 B 本轮完成还是继续等待，A 都应当能直接跨块。
+                seqs, plan = self.step(scheduler)
+                self.assertEqual(seqs, [a])
+                self.assertEqual(plan.decode_tokens, 1)
+                self.assertTrue(a.is_finished)
+                if not b.is_finished:
+                    self.step(scheduler)
+                self.assertTrue(b.is_finished and scheduler.is_finished())
+                self.assertEqual(len(scheduler.block_manager.free_block_ids), blocks)
+
+    def test_only_reserve_for_decodes_that_will_cross_a_block(self):
+        # A 下一步仍能写入原块，或写满当前块就结束。两种情况都无需推迟 B。
+        for length, outputs in ((254, 3), (255, 2)):
+            with self.subTest(length=length, outputs=outputs):
+                scheduler = make_scheduler(blocks=3, enable_kv_reservation=True)
+                a = Sequence([1] * length, SamplingParams(max_tokens=outputs, ignore_eos=True))
+                b = Sequence([2] * 257, SamplingParams(max_tokens=3, ignore_eos=True))
+                scheduler.add(a)
+                self.step(scheduler)
+                scheduler.add(b)
+                seqs, _ = self.step(scheduler)
+                self.assertEqual(seqs, [a, b])
+
+    def test_each_crossing_decode_needs_its_own_block(self):
+        scheduler = make_scheduler(blocks=4, enable_kv_reservation=True)
+        params = SamplingParams(max_tokens=3, ignore_eos=True)
+        a, b = Sequence([1] * 255, params), Sequence([2] * 255, params)
+        scheduler.add(a)
+        scheduler.add(b)
+        self.step(scheduler)
+
+        # A、B 都即将跨块，剩下两块都要预留。C 只需一块也得等。
+        c = Sequence([3], params)
+        scheduler.add(c)
+        seqs, _ = self.step(scheduler)
+        self.assertEqual(seqs, [a, b])
+        seqs, plan = self.step(scheduler)
+        self.assertEqual(seqs, [a, b])
+        self.assertEqual(plan.decode_tokens, 2)
+        self.assertTrue(a.is_finished and b.is_finished)
+        seqs, _ = self.step(scheduler)
+        self.assertEqual(seqs, [c])
 
 
 class DecodePriorityTest(unittest.TestCase):

@@ -55,7 +55,8 @@ class BlockManager:
         self.used_block_ids.remove(block_id)
         self.free_block_ids.append(block_id)
 
-    def can_allocate(self, seq: Sequence) -> int:
+    def can_allocate(self, seq: Sequence, *, reserved_blocks: int = 0, remaining: int = 0) -> int:
+        """返回可复用的前缀块数，空闲块不足时返回 -1。remaining 是本轮剩余 token 预算。"""
         h = -1
         num_cached_blocks = 0
         num_new_blocks = seq.num_blocks
@@ -68,7 +69,14 @@ class BlockManager:
             num_cached_blocks += 1
             if block_id in self.used_block_ids:
                 num_new_blocks -= 1
-        if len(self.free_block_ids) < num_new_blocks:
+
+        # 本轮能读完输入并生成最后一个 token 的请求会在下一轮 Decode 前归还块。
+        if reserved_blocks and seq.num_completion_tokens + 1 == seq.max_tokens:
+            uncached_tokens = seq.num_tokens - num_cached_blocks * self.block_size
+            if uncached_tokens <= remaining:
+                reserved_blocks = 0
+
+        if len(self.free_block_ids) < num_new_blocks + reserved_blocks:
             return -1
         return num_cached_blocks
 
@@ -102,6 +110,13 @@ class BlockManager:
 
     def can_append(self, seq: Sequence) -> bool:
         return len(self.free_block_ids) >= (len(seq) % self.block_size == 1)
+
+    def need_reserve(self, seq: Sequence) -> bool:
+        """判断本轮已选中的 Decode 请求是否需要为下一轮预留 KV Block。"""
+        return (
+            len(seq) % self.block_size == 0
+            and seq.num_completion_tokens + 1 < seq.max_tokens
+        )
 
     def may_append(self, seq: Sequence):
         if len(seq) % self.block_size == 1:

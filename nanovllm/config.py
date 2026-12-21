@@ -17,6 +17,7 @@ class Config:
     kvcache_block_size: int = 256
     num_kvcache_blocks: int = -1
     decode_first: bool = False
+    enable_kv_reservation: bool = False  # Decode 优先时，为下一轮可能跨块的请求预留空间
 
     def __post_init__(self):
         assert os.path.isdir(self.model)
