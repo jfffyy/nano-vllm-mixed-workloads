@@ -54,7 +54,11 @@ class LLMEngine:
         # 分别统计两种阶段的 token 数量
         prefill = plan.prefill_tokens
         decode = plan.decode_tokens
-        token_ids = self.model_runner.call("run", seqs, plan)
+        try:
+            token_ids = self.model_runner.call("run", seqs, plan)
+        except Exception:
+            self.scheduler.abort_step(seqs)
+            raise
         self.scheduler.postprocess(seqs, token_ids, plan)
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
         return outputs, prefill, decode

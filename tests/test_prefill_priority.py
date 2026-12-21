@@ -91,7 +91,7 @@ class SchedulingErrorTest(unittest.TestCase):
         # 暂时没有可分配的块，但该请求本身可以装入缓存池。
         scheduler = make_scheduler(blocks=2)
         held = Sequence([1] * 64)
-        scheduler.block_manager.allocate(held, 0)
+        scheduler.block_manager.allocate(held, [])
         scheduler.add(Sequence([2] * 300))
         with self.assertRaisesRegex(RuntimeError, "可用 KV 块 1/2"):
             scheduler.schedule(decode_first=True)
@@ -148,6 +148,97 @@ class PrefillPriorityTest(unittest.TestCase):
             *[[("B", "prefill", 512)] for _ in range(4)],
             [("A", "decode", 1)],
         ])
+
+
+class PendingPrefixTest(unittest.TestCase):
+    def test_waiter_leaves_blocks_and_budget_for_independent_request(self):
+        for decode_first in (False, True):
+            with self.subTest(decode_first=decode_first):
+                scheduler = make_scheduler(budget=1024, blocks=4)
+                pool = scheduler.block_manager
+                params = SamplingParams(max_tokens=1, ignore_eos=True)
+                a, b, c = [Sequence([prefix] * 256 + [tail], params)
+                           for prefix, tail in ((1, 7), (1, 8), (2, 9))]
+                for seq in (a, b, c):
+                    scheduler.add(seq)
+
+                with patch.object(pool, "compute_hash", wraps=pool.compute_hash) as compute:
+                    seqs, plan = scheduler.schedule(decode_first=decode_first)
+                    self.assertEqual(seqs, [a, c])
+                    self.assertEqual(plan.prefill_tokens, 514)
+                    self.assertEqual(list(scheduler.waiting), [b])
+                    self.assertFalse(b.block_table)
+                    self.assertEqual((b.num_skipped, b.num_scheduled_tokens), (0, 0))
+                    self.assertFalse(pool.hash_to_block_id)
+
+                    scheduler.postprocess(seqs, [42, 43], plan)
+                    seqs, plan = scheduler.schedule(decode_first=decode_first)
+                    self.assertEqual(seqs, [b])
+                    self.assertEqual((plan.items[0].start, plan.prefill_tokens), (256, 1))
+                    scheduler.postprocess(seqs, [44], plan)
+                    # 每条请求只有一个完整块，等待重试与正式发布均无需重复算哈希。
+                    self.assertEqual(compute.call_count, 3)
+                self.assertTrue(scheduler.is_finished())
+                self.assertEqual(len(pool.free_block_ids), 4)
+
+    def test_eight_requests_share_seven_blocks_after_first_prefill(self):
+        scheduler = make_scheduler(budget=16384, blocks=32)
+        pool = scheduler.block_manager
+        params = SamplingParams(max_tokens=2, ignore_eos=True)
+        requests = [Sequence([1] * 1792 + [10 + i] * 256, params) for i in range(8)]
+        for seq in requests:
+            scheduler.add(seq)
+        seqs, plan = scheduler.schedule()
+        self.assertEqual(seqs, requests[:1])
+        self.assertEqual(plan.prefill_tokens, 2048)
+        self.assertEqual(list(scheduler.waiting), requests[1:])
+        scheduler.postprocess(seqs, [42], plan)
+
+        seqs, plan = scheduler.schedule()
+        self.assertEqual(seqs, requests[1:])
+        self.assertEqual(plan.prefill_tokens, 7 * 256)
+        common = requests[0].block_table[:7]
+        self.assertTrue(all(seq.block_table[:7] == common for seq in seqs))
+        self.assertEqual(len(pool.used_block_ids), 15)
+        self.assertTrue(all(pool.blocks[i].ref_count == 8 for i in common))
+        self.assertTrue(all(pool.blocks[s.block_table[-1]].ref_count == 1 for s in requests))
+        scheduler.postprocess(seqs, [42] * 7, plan)
+        seqs, plan = scheduler.schedule()
+        scheduler.postprocess(seqs, [43] * 8, plan)
+        self.assertTrue(scheduler.is_finished())
+        self.assertEqual(len(pool.free_block_ids), 32)
+        self.assertTrue(all(block.ref_count == 0 for block in pool.blocks))
+
+    def test_wait_on_first_missing_block_after_partial_prefill(self):
+        scheduler = make_scheduler(budget=300)
+        params = SamplingParams(max_tokens=1, ignore_eos=True)
+        a, b = [Sequence([1] * 512 + [tail], params) for tail in (2, 3)]
+        scheduler.add(a)
+        scheduler.add(b)
+        seqs, plan = scheduler.schedule(decode_first=True)
+        scheduler.postprocess(seqs, [None], plan)
+        self.assertEqual(len(scheduler.block_manager.hash_to_block_id), 1)
+
+        # A 的第二块在本轮才写满。B 先命中第一块，在第二块处等待。
+        seqs, plan = scheduler.schedule(decode_first=True)
+        self.assertEqual(seqs, [a])
+        self.assertFalse(b.block_table)
+        scheduler.postprocess(seqs, [42], plan)
+        seqs, plan = scheduler.schedule(decode_first=True)
+        self.assertEqual(seqs, [b])
+        self.assertEqual((plan.items[0].start, plan.prefill_tokens), (512, 1))
+        scheduler.postprocess(seqs, [43], plan)
+        self.assertTrue(scheduler.is_finished())
+
+    def test_hash_collision_does_not_delay_unrelated_request(self):
+        scheduler = make_scheduler(budget=1024)
+        a, b = [Sequence([token] * 257) for token in (1, 2)]
+        scheduler.add(a)
+        scheduler.add(b)
+        with patch.object(scheduler.block_manager, "compute_hash", return_value=42):
+            seqs, plan = scheduler.schedule()
+        self.assertEqual(seqs, [a, b])
+        self.assertEqual(plan.prefill_tokens, 514)
 
 
 class KVReservationTest(unittest.TestCase):

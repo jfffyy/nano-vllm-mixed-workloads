@@ -2,7 +2,7 @@ from collections import deque
 from dataclasses import dataclass
 
 from nanovllm.config import Config
-from nanovllm.engine.block_manager import BlockManager
+from nanovllm.engine.block_manager import AllocationStatus, BlockManager, PendingPrefixes
 from nanovllm.engine.sequence import Sequence, SequenceStatus
 
 
@@ -65,6 +65,7 @@ class Scheduler:
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.enable_kv_reservation = config.enable_kv_reservation
+        self.prefix_sharing = config.prefix_sharing
         self.eos = config.eos
         self.block_size = config.kvcache_block_size
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
@@ -169,16 +170,25 @@ class Scheduler:
         num_batched_tokens = 0
         skipped: deque[Sequence] = deque()
 
+        # 只在本轮有效。按逻辑块位置和链式哈希查找，再核对 token 内容。
+        pending_prefixes: PendingPrefixes | None = {} if self.prefix_sharing != "off" else None
         while self.waiting and len(scheduled_seqs) < seq_budget:
             seq = self.waiting[0]
             remaining = token_budget - num_batched_tokens
             if remaining <= 0:
                 break
+            cached_block_ids = None
             if not seq.block_table:
-                num_cached_blocks = self.block_manager.can_allocate(
+                cached_block_ids = self.block_manager.can_allocate(
                     seq, reserved_blocks=reserved_blocks, remaining=remaining,
+                    pending_prefixes=pending_prefixes,
+                    share_pending=self.prefix_sharing == "in_batch",
                 )
-                if num_cached_blocks == -1:
+                if cached_block_ids is AllocationStatus.WAIT_FOR_PREFIX:
+                    # 等待前缀不计入 KV 不足的跳过次数，继续检查后面的独立请求。
+                    skipped.append(self.waiting.popleft())
+                    continue
+                if cached_block_ids is None:
                     if not skip_blocked:
                         break
                     # 暂缓接纳新请求，等正在运行的请求释放 KV。
@@ -191,13 +201,13 @@ class Scheduler:
                     seq.num_skipped += 1
                     skipped.append(self.waiting.popleft())
                     continue
-                num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
+                num_tokens = seq.num_tokens - len(cached_block_ids) * self.block_size
             else:
                 num_tokens = seq.num_tokens - seq.num_cached_tokens
             if not allow_partial_after_first and scheduled_seqs and remaining < num_tokens:
                 break
-            if not seq.block_table:
-                self.block_manager.allocate(seq, num_cached_blocks)
+            if cached_block_ids is not None:
+                self.block_manager.allocate(seq, cached_block_ids)
             seq.num_scheduled_tokens = min(num_tokens, remaining)
             num_batched_tokens += seq.num_scheduled_tokens
             if seq.num_cached_tokens + seq.num_scheduled_tokens == seq.num_tokens:
@@ -206,6 +216,13 @@ class Scheduler:
                 self.running.append(seq)
             seq.num_skipped = 0
             scheduled_seqs.append(seq)
+            # 先确定写入者已入选，再登记它本轮能写满的块。读取者不会重复登记共享部分。
+            if (
+                pending_prefixes is not None and self.waiting
+                and num_batched_tokens < token_budget and len(scheduled_seqs) < seq_budget
+            ):
+                for i, h, _ in self.block_manager.completed_blocks(seq):
+                    pending_prefixes[i, h] = seq
         self.waiting.extendleft(reversed(skipped))
         return scheduled_seqs
 
@@ -219,7 +236,7 @@ class Scheduler:
             if protect_prefill and self.waiting and len(scheduled_seqs) == decode_limit - 1:
                 head = self.waiting[0]
                 if head.num_skipped >= self.max_skips and (
-                    head.block_table or self.block_manager.can_allocate(head) != -1
+                    head.block_table or self.block_manager.can_allocate(head) is not None
                 ):
                     break
             seq = self.running.popleft()
@@ -242,6 +259,14 @@ class Scheduler:
         seq.is_prefill = True
         self.block_manager.deallocate(seq)
         self.waiting.appendleft(seq)
+
+    def abort_step(self, seqs: list[Sequence]):
+        """前向失败时整批撤销引用，保留已生成的 token，重试时从有效缓存重新查找。"""
+        for seq in reversed(seqs):
+            queue = self.running if seq.status == SequenceStatus.RUNNING else self.waiting
+            queue.remove(seq)
+            seq.num_scheduled_tokens = 0
+            self.preempt(seq)
 
     def postprocess(self, seqs: list[Sequence], token_ids: list[int | None], plan: StepPlan):
         for seq, token_id, item in zip(seqs, token_ids, plan.items, strict=True):

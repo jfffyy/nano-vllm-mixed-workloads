@@ -33,6 +33,12 @@
 
 [三块池对照](docs/experiments.md#reservation)中，预留让 B 避免了一次抢占，也让它多等了两步。开启 CUDA Graph 时输出吞吐量上升，Eager 下则下降。两种模式中 B 的首 token 延迟都增加了。
 
+### 在一次 Prefill 中共享公共前缀
+
+多条请求同时到达时，默认的 `prefix_sharing="defer"` 会让后续请求等首条请求写完公共前缀。设置 `LLM(model_path, prefix_sharing="in_batch")` 后，同一批内只由一条请求写入公共块，其他请求通过块表读取它们，只计算各自的后缀。`"off"` 关闭本轮新前缀的共享，三种模式都能复用之前已写完的 KV。
+
+[8 条请求的对照实验](docs/experiments.md#prefix-sharing)中，分轮和同批复用都只需计算 3,840 个输入 token。同批复用将首条请求前两个输出的间隔从 42.07 ms 缩短到 5.18 ms，但它等到首个输出的时间从 35.66 ms 增加到 68.63 ms。
+
 ### 跳过中间分块的词表投影和采样
 
 在 RTX 5070 Ti 上用 Qwen3-0.6B 做单请求对照，输入 2,048 个 token，每轮预算 512，贪心生成 1 个 token。
