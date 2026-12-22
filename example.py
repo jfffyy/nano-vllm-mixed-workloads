@@ -15,6 +15,7 @@ def main(args):
         max_tokens=args.max_tokens,
         top_k=args.top_k,
         top_p=args.top_p,
+        n=args.n,
     )
     prompts = [
         "introduce yourself",
@@ -30,10 +31,13 @@ def main(args):
     ]
     outputs = llm.generate(prompts, sampling_params)
 
-    for prompt, output in zip(prompts, outputs):
+    for i, prompt in enumerate(prompts):
         print("\n")
         print(f"Prompt: {prompt!r}")
-        print(f"Completion: {output['text']!r}")
+        for j in range(args.n):
+            output = outputs[i * args.n + j]
+            label = f"Completion {j + 1}" if args.n > 1 else "Completion"
+            print(f"{label}: {output['text']!r}")
 
 
 if __name__ == "__main__":
@@ -45,5 +49,6 @@ if __name__ == "__main__":
     parser.add_argument("--top-k", type=int, default=-1)
     parser.add_argument("--top-p", type=float, default=1.0)
     parser.add_argument("--max-tokens", type=int, default=256)
+    parser.add_argument("--n", type=int, default=1, help="每条输入生成的候选回答数量")
     args = parser.parse_args()
     main(args)

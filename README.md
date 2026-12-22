@@ -39,6 +39,12 @@
 
 [8 条请求的对照实验](docs/experiments.md#prefix-sharing)中，分轮和同批复用都只需计算 3,840 个输入 token。同批复用将首条请求前两个输出的间隔从 42.07 ms 缩短到 5.18 ms，但它等到首个输出的时间从 35.66 ms 增加到 68.63 ms。
 
+### 一次 Prefill 生成多个候选回答
+
+`SamplingParams(n=3, temperature=0.8)` 为每条输入生成三个回答，默认 `n=1`。也可以在 [example.py](example.py) 中用 `python example.py --model-path "$MODEL" --n 3` 体验。调用 `llm.generate(prompts, sampling_params)` 时，结果按输入顺序平铺，每条结果仍包含 `text` 和 `token_ids`。两条输入都设为 3 时，前三条结果属于第一条输入，后三条属于第二条。
+
+首轮采样复用同一行 logits。原请求保留第一个候选，另外两个分支共享它的 KV。后续写入时，只复制共享尾块中已经写入的部分，完整块继续共享。遇到 EOS 的分支可以单独结束。采样允许重复，`temperature=0` 时各分支采用贪心选择。
+
 ### 跳过中间分块的词表投影和采样
 
 在 RTX 5070 Ti 上用 Qwen3-0.6B 做单请求对照，输入 2,048 个 token，每轮预算 512，贪心生成 1 个 token。

@@ -134,6 +134,19 @@ class BlockManager:
         # 这些位置由已完成的前缀或同批写入者提供，本请求只为后缀生成写入槽位。
         seq.num_cached_tokens = len(cached_block_ids) * self.block_size
 
+    def fork(self, parent: Sequence, child: Sequence):
+        """让子请求共享父请求的 KV Cache。"""
+        # 确保子请求尚未分配物理块
+        assert not child.block_table
+        # 子请求只生成自己的一个回答，不能继承父请求的分支数量。
+        child.n = 1
+        # 复制块表
+        child.block_table = parent.block_table.copy()
+        child.num_cached_tokens = parent.num_cached_tokens
+        # 增加每个物理块的引用计数
+        for block_id in child.block_table:
+            self.blocks[block_id].ref_count += 1
+
     def deallocate(self, seq: Sequence):
         for block_id in reversed(seq.block_table):
             block = self.blocks[block_id]
@@ -143,8 +156,21 @@ class BlockManager:
         seq.num_cached_tokens = 0
         seq.block_table.clear()
 
+    def needs_cow(self, seq: Sequence) -> bool:
+        """判断当前请求写入下一个 token 时是否需要写时复制。"""
+        if not seq.block_table:
+            return False
+        block_id = seq.block_table[-1]
+        block = self.blocks[block_id]
+
+        cached = seq.num_cached_tokens % self.block_size
+
+        return cached > 0 and block.ref_count > 1
+
     def can_append(self, seq: Sequence) -> bool:
-        return len(self.free_block_ids) >= (len(seq) % self.block_size == 1)
+        need_new_block = len(seq) % self.block_size == 1
+        need_cow = self.needs_cow(seq)
+        return len(self.free_block_ids) >=  (need_new_block or need_cow)
 
     def need_reserve(self, seq: Sequence) -> bool:
         """判断本轮已选中的 Decode 请求是否需要为下一轮预留 KV Block。"""
@@ -153,9 +179,19 @@ class BlockManager:
             and seq.num_completion_tokens + 1 < seq.max_tokens
         )
 
-    def may_append(self, seq: Sequence):
+    def may_append(self, seq: Sequence)-> tuple[int,int,int]|None:
         if len(seq) % self.block_size == 1:
             seq.block_table.append(self._allocate_block())
+        elif self.needs_cow(seq):
+            old_id = seq.block_table[-1]
+            new_id = self._allocate_block()
+            self.blocks[old_id].ref_count -= 1
+            seq.block_table[-1] = new_id
+
+            count = seq.num_cached_tokens % self.block_size
+            return old_id, new_id, count
+        return None
+
 
     def completed_blocks(self, seq: Sequence) -> Iterator[tuple[int, int, list[int]]]:
         """按顺序枚举本轮将填满的块，部分写入的尾块要等后续轮次。"""

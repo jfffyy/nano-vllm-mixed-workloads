@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from nanovllm.engine.model_runner import ModelRunner, _graph_batch_sizes
 from nanovllm.engine.scheduler import StepItem, StepPlan
 from nanovllm.engine.sequence import Sequence
+from nanovllm.sampling_params import SamplingParams
 from nanovllm.utils.context import Context, get_context, reset_context, set_context
 
 
@@ -66,6 +67,25 @@ class ModelRunnerTest(unittest.TestCase):
         self.runner.run_model.assert_called_once()
         self.runner.sampler.assert_not_called()
         self.assertEqual(get_context(), Context())
+
+    def test_mixed_batch_uses_one_logits_row_per_request(self):
+        decode = Sequence([1], SamplingParams(n=3))
+        decode.append_token(7)
+        partial = Sequence([2] * 5, SamplingParams(n=5))
+        parent = Sequence([3] * 3, SamplingParams(n=2))
+        plan = StepPlan((
+            StepItem(decode.seq_id, 1, 1, True, True),
+            StepItem(partial.seq_id, 0, 4, False, False),
+            StepItem(parent.seq_id, 0, 3, False, True),
+        ))
+        logits = torch.zeros(2, 32)
+        self.runner.run_model.return_value = logits
+        self.runner.sampler.return_value = torch.tensor([[8, 9], [21, 22]])
+        result = self.runner.run([decode, partial, parent], plan)
+
+        self.runner.prepare_sample.assert_called_once_with([decode, parent])
+        self.runner.sampler.assert_called_once_with(logits, num_samples=2)
+        self.assertEqual(result, [8, None, [21, 22]])
 
     def test_cleanup_on_error_preserves_exception(self):
         seq = Sequence([1])

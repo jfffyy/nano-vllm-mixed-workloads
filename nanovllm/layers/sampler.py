@@ -21,12 +21,19 @@ class Sampler(nn.Module):
         top_ks: torch.Tensor | None = None,
         top_ps: torch.Tensor | None = None,
         max_top_k: int | None = None,
+        *,
+        num_samples: int = 1,
     ):
-        if top_ks is None and top_ps is None:
+        unfiltered = top_ks is None and top_ps is None
+        if unfiltered and num_samples == 1:
             return self._sample_fast(logits, temperatures)
 
         greedy_tokens = logits.argmax(dim=-1)
         logits = logits.float() / temperatures.clamp_min(1e-5).unsqueeze(dim=1)
+        if unfiltered:
+            # 同一行概率分布有放回地抽取多个首 token，无需复制词表大小的 logits。
+            draws = torch.multinomial(logits.softmax(dim=-1), num_samples, replacement=True)
+            return torch.where(temperatures[:, None] == 0, greedy_tokens[:, None], draws)
         vocab_size = logits.size(-1)
 
         if max_top_k is not None and max_top_k < vocab_size:
@@ -50,6 +57,11 @@ class Sampler(nn.Module):
             logits_sort = logits_sort.masked_fill(top_p_mask, -float("inf"))
 
         probs = torch.softmax(logits_sort, dim=-1)
+        if num_samples > 1:
+            draws = torch.multinomial(probs, num_samples, replacement=True)
+            tokens = logits_idx.gather(dim=-1, index=draws)
+            return torch.where(temperatures[:, None] == 0, greedy_tokens[:, None], tokens)
+
         sampled_idx = probs.div(
             torch.empty_like(probs).exponential_(1).clamp_min_(1e-10)
         ).argmax(dim=-1, keepdim=True)

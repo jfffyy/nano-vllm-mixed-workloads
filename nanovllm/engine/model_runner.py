@@ -5,7 +5,7 @@ from multiprocessing.synchronize import Event
 from multiprocessing.shared_memory import SharedMemory
 
 from nanovllm.config import Config
-from nanovllm.engine.sequence import Sequence
+from nanovllm.engine.sequence import SampleResult, Sequence
 from nanovllm.models.qwen3 import Qwen3ForCausalLM
 from nanovllm.models.models import model_dict
 from nanovllm.layers.sampler import Sampler
@@ -132,6 +132,14 @@ class ModelRunner:
                 module.v_cache = self.kv_cache[1, layer_id]
                 layer_id += 1
 
+    @torch.inference_mode()
+    def copy_blocks(self, copy_tasks: tuple[tuple[int, int, int], ...]):
+        """执行 KV Cache 写时复制任务。"""
+        for src, dst, count in copy_tasks:
+            self.kv_cache[:, :, dst, :count].copy_(
+                self.kv_cache[:, :, src, :count]
+            )
+
     def prepare_block_tables(self, seqs: list[Sequence]):
         max_len = max(len(seq.block_table) for seq in seqs)
         block_tables = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]
@@ -247,12 +255,23 @@ class ModelRunner:
             graph.replay()
             return self.model.compute_logits(graph_vars["outputs"][:bs])
 
-    def run(self, seqs: list[Sequence], plan: StepPlan) -> list[int | None] | None:
-        # 混合批次使用变长 Prefill 路径，只有纯 Decode 可以回放计算图。
+    def run(self, seqs: list[Sequence], plan: StepPlan) -> list[SampleResult] | None:
+        # 前向计算之前，完成 KV Cache 写时复制
+        if plan.copy_tasks:
+            self.copy_blocks(plan.copy_tasks)
+
+        # 判断本轮是否包含 Prefill
         is_prefill = plan.prefill_tokens > 0
+
+        # 获取需要采样的请求及对应位置
         seq_indices, token_indices = plan.get_sample_indices()
         do_sample = bool(seq_indices)
-        return self._run(seqs, is_prefill, do_sample, seq_indices=seq_indices, token_indices=token_indices)
+
+        return self._run(
+            seqs, is_prefill, do_sample,
+            seq_indices=seq_indices,
+            token_indices=token_indices
+        )
 
     def _run(
         self,
@@ -261,7 +280,7 @@ class ModelRunner:
         do_sample: bool,
         seq_indices: list[int] | None = None,
         token_indices: list[int] | None = None,
-    ) -> list[int | None] | None:
+    ) -> list[SampleResult] | None:
         try:
             if is_prefill:
                 input_ids, positions = self.prepare_prefill(seqs, token_indices)
@@ -278,8 +297,17 @@ class ModelRunner:
             indices = range(len(seqs)) if seq_indices is None else seq_indices
             sample_seqs = [seqs[i] for i in indices]
             sample_args = self.prepare_sample(sample_seqs)
+            token_ids: list[SampleResult] = [None] * len(seqs)
+            # 纯 Decode 每个分支只取一个 token。混合批次按请求裁掉多余的采样列。
+            if is_prefill:
+                counts = [seq.num_samples for seq in sample_seqs]
+                width = max(counts, default=1)
+                if width > 1:
+                    rows = self.sampler(logits, *sample_args, num_samples=width).tolist()
+                    for i, row, count in zip(indices, rows, counts, strict=True):
+                        token_ids[i] = row[:count] if count > 1 else row[0]
+                    return token_ids
             sampled_ids = self.sampler(logits, *sample_args).tolist()
-            token_ids: list[int | None] = [None] * len(seqs)
             for i, token_id in zip(indices, sampled_ids, strict=True):
                 token_ids[i] = token_id
             return token_ids

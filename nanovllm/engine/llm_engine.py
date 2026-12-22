@@ -41,11 +41,12 @@ class LLMEngine:
         for p in self.ps:
             p.join()
 
-    def add_request(self, prompt: str | list[int], sampling_params: SamplingParams):
+    def add_request(self, prompt: str | list[int], sampling_params: SamplingParams) -> Sequence:
         if isinstance(prompt, str):
             prompt = self.tokenizer.encode(prompt)
         seq = Sequence(prompt, sampling_params)
         self.scheduler.add(seq)
+        return seq
 
     def step(self):
         seqs, plan = self.scheduler.schedule(
@@ -59,8 +60,8 @@ class LLMEngine:
         except Exception:
             self.scheduler.abort_step(seqs)
             raise
-        self.scheduler.postprocess(seqs, token_ids, plan)
-        outputs = [(seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished]
+        finished = self.scheduler.postprocess(seqs, token_ids, plan)
+        outputs = [(seq.seq_id, seq.completion_token_ids) for seq in finished]
         return outputs, prefill, decode
 
     def is_finished(self):
@@ -72,11 +73,18 @@ class LLMEngine:
         sampling_params: SamplingParams | list[SamplingParams],
         use_tqdm: bool = True,
     ) -> list[dict]:
-        pbar = tqdm(total=len(prompts), desc="Generating", dynamic_ncols=True, disable=not use_tqdm)
+        """按输入顺序平铺候选回答，每个输入连续返回对应的 n 条结果。"""
         if not isinstance(sampling_params, list):
             sampling_params = [sampling_params] * len(prompts)
-        for prompt, sp in zip(prompts, sampling_params):
-            self.add_request(prompt, sp)
+        if len(sampling_params) != len(prompts):
+            raise ValueError("每条输入都需要一份 SamplingParams")
+        pbar = tqdm(total=sum(sp.n for sp in sampling_params), desc="Generating",
+                    dynamic_ncols=True, disable=not use_tqdm)
+        # 子请求的 ID 在首轮采样后才产生，保留每条输入对应的列表即可。
+        groups = [
+            self.add_request(prompt, sp).branch_seq_ids
+            for prompt, sp in zip(prompts, sampling_params)
+        ]
         outputs = {}
         prefill_throughput = decode_throughput = 0.
         while not self.is_finished():
@@ -95,6 +103,7 @@ class LLMEngine:
                 outputs[seq_id] = token_ids
                 pbar.update(1)
         pbar.close()
-        outputs = [outputs[seq_id] for seq_id in sorted(outputs.keys())]
-        outputs = [{"text": self.tokenizer.decode(token_ids), "token_ids": token_ids} for token_ids in outputs]
-        return outputs
+        return [
+            {"text": self.tokenizer.decode(outputs[seq_id]), "token_ids": outputs[seq_id]}
+            for group in groups for seq_id in group
+        ]

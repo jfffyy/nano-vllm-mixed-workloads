@@ -3,7 +3,7 @@ from dataclasses import dataclass
 
 from nanovllm.config import Config
 from nanovllm.engine.block_manager import AllocationStatus, BlockManager, PendingPrefixes
-from nanovllm.engine.sequence import Sequence, SequenceStatus
+from nanovllm.engine.sequence import SampleResult, Sequence, SequenceStatus
 
 
 @dataclass(frozen=True)
@@ -22,6 +22,7 @@ class StepPlan:
     """描述当前调度轮次中整个 batch 的执行计划。"""
 
     items: tuple[StepItem, ...]
+    copy_tasks: tuple[tuple[int, int, int], ...] = ()
 
     @property
     def prefill_tokens(self) -> int:
@@ -79,7 +80,7 @@ class Scheduler:
     def add(self, seq: Sequence):
         self.waiting.append(seq)
 
-    def _build_plan(self, seqs: list[Sequence]) -> StepPlan:
+    def _build_plan(self, seqs: list[Sequence],copy_tasks: list[tuple[int, int, int]]) -> StepPlan:
         """根据本轮选中的请求生成调度计划。"""
         items = []
 
@@ -97,7 +98,7 @@ class Scheduler:
 
             items.append(item)
 
-        plan = StepPlan(items=tuple(items))
+        plan = StepPlan(items=tuple(items), copy_tasks=tuple(copy_tasks))
         # 检查请求是否重复
         seq_ids = [item.seq_id for item in plan.items]
         assert len(set(seq_ids)) == len(seq_ids), "存在重复调度的请求"
@@ -113,9 +114,9 @@ class Scheduler:
             raise RuntimeError("调度队列为空")
         if self.max_num_batched_tokens < 1 or self.max_num_seqs < 1:
             raise ValueError("Token 预算和最大并发数必须大于 0")
-
+        copy_tasks: list[tuple[int, int, int]] = []
         if decode_first:
-            scheduled_seqs = self._schedule_decode(protect_prefill=True)
+            scheduled_seqs,copy_tasks = self._schedule_decode(protect_prefill=True)
             num_decode = len(scheduled_seqs)
             token_budget = self.max_num_batched_tokens - num_decode
             seq_budget = self.max_num_seqs - num_decode
@@ -142,7 +143,7 @@ class Scheduler:
                 self.max_num_seqs,
             )
             if not scheduled_seqs:
-                scheduled_seqs = self._schedule_decode()
+                scheduled_seqs,copy_tasks = self._schedule_decode()
 
         if not scheduled_seqs:
             total = len(self.block_manager.blocks)
@@ -155,7 +156,7 @@ class Scheduler:
                 f"本轮无法调度，可用 KV 块 {len(self.block_manager.free_block_ids)}/{total}，"
                 f"Token 预算 {self.max_num_batched_tokens}，并发上限 {self.max_num_seqs}"
             )
-        return scheduled_seqs, self._build_plan(scheduled_seqs)
+        return scheduled_seqs, self._build_plan(scheduled_seqs,copy_tasks)
 
     def _schedule_prefill(
         self,
@@ -226,9 +227,10 @@ class Scheduler:
         self.waiting.extendleft(reversed(skipped))
         return scheduled_seqs
 
-    def _schedule_decode(self, *, protect_prefill: bool = False) -> list[Sequence]:
+    def _schedule_decode(self, *, protect_prefill: bool = False) -> tuple[list[Sequence], list[tuple[int, int, int]]]:
         """选择本轮需要执行 Decode 的请求。"""
         scheduled_seqs = []
+        copy_tasks: list[tuple[int, int, int]] = []
         # 每个 Decode 请求占用一个 token 和一个并发名额。
         decode_limit = min(self.max_num_seqs, self.max_num_batched_tokens)
         while self.running and len(scheduled_seqs) < decode_limit:
@@ -249,10 +251,12 @@ class Scheduler:
             else:
                 seq.num_scheduled_tokens = 1
                 seq.is_prefill = False
-                self.block_manager.may_append(seq)
+                copy_task = self.block_manager.may_append(seq)
+                if copy_task is not None:
+                    copy_tasks.append(copy_task)
                 scheduled_seqs.append(seq)
         self.running.extendleft(reversed(scheduled_seqs))
-        return scheduled_seqs
+        return scheduled_seqs, copy_tasks
 
     def preempt(self, seq: Sequence):
         seq.status = SequenceStatus.WAITING
@@ -268,8 +272,20 @@ class Scheduler:
             seq.num_scheduled_tokens = 0
             self.preempt(seq)
 
-    def postprocess(self, seqs: list[Sequence], token_ids: list[int | None], plan: StepPlan):
-        for seq, token_id, item in zip(seqs, token_ids, plan.items, strict=True):
+    def _append_sample(self, seq: Sequence, token_id: int, finished: list[Sequence]):
+        seq.append_token(token_id)
+        if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
+            seq.status = SequenceStatus.FINISHED
+            self.block_manager.deallocate(seq)
+            self.running.remove(seq)
+            finished.append(seq)
+
+    def postprocess(
+        self, seqs: list[Sequence], token_ids: list[SampleResult], plan: StepPlan,
+    ) -> list[Sequence]:
+        """返回本轮结束的全部请求，包括首个 token 就结束的子请求。"""
+        finished = []
+        for seq, sample, item in zip(seqs, token_ids, plan.items, strict=True):
             assert seq.seq_id == item.seq_id
             assert seq.num_cached_tokens == item.start
             assert seq.num_scheduled_tokens == item.count
@@ -278,9 +294,20 @@ class Scheduler:
             seq.num_scheduled_tokens = 0
             if not item.needs_sample:
                 continue
-            assert token_id is not None
-            seq.append_token(token_id)
-            if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:
-                seq.status = SequenceStatus.FINISHED
-                self.block_manager.deallocate(seq)
-                self.running.remove(seq)
+            assert sample is not None
+            if isinstance(sample, int):
+                self._append_sample(seq, sample, finished)
+                continue
+
+            # 先共享整个 Prompt，再分别追加首 token。父请求可能立即遇到 EOS。
+            assert len(sample) == seq.num_samples and seq.num_completion_tokens == 0
+            branches = [seq]
+            for _ in range(len(sample) - 1):
+                child = seq.new_branch()
+                self.block_manager.fork(seq, child)
+                child.status = SequenceStatus.RUNNING
+                self.running.append(child)
+                branches.append(child)
+            for branch, token_id in zip(branches, sample, strict=True):
+                self._append_sample(branch, token_id, finished)
+        return finished
