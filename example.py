@@ -8,7 +8,10 @@ from transformers import AutoTokenizer
 def main(args):
     path = os.path.expanduser(args.model_path)
     tokenizer = AutoTokenizer.from_pretrained(path)
-    llm = LLM(path, enforce_eager=args.enforce_eager, tensor_parallel_size=args.tensor_parallel_size)
+    llm = LLM(
+        path, enforce_eager=args.enforce_eager,
+        tensor_parallel_size=args.tensor_parallel_size, cow_backend=args.cow_backend,
+    )
 
     sampling_params = SamplingParams(
         temperature=args.temperature,
@@ -50,5 +53,7 @@ if __name__ == "__main__":
     parser.add_argument("--top-p", type=float, default=1.0)
     parser.add_argument("--max-tokens", type=int, default=256)
     parser.add_argument("--n", type=int, default=1, help="每条输入生成的候选回答数量")
+    parser.add_argument("--cow-backend", choices=("torch", "cuda", "cuda_prefix"), default="torch",
+                        help="多候选生成时的 KV Cache 写时复制后端")
     args = parser.parse_args()
     main(args)

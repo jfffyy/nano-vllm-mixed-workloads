@@ -12,6 +12,7 @@ from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
 from nanovllm.engine.scheduler import StepPlan
+from nanovllm.kernels.kv_copy import CudaBlockCopier
 
 
 def _graph_batch_sizes(max_bs: int) -> list[int]:
@@ -124,7 +125,16 @@ class ModelRunner:
         block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
         config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
         assert config.num_kvcache_blocks > 0
-        self.kv_cache = torch.empty(2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads, head_dim)
+        self.kv_cache = torch.empty(
+            2, hf_config.num_hidden_layers, config.num_kvcache_blocks,
+            self.block_size, num_kv_heads, head_dim
+        )
+        # 只有选择 CUDA 后端时才编译内核并预分配任务缓冲区。
+        self.block_copier = None
+        if config.cow_backend in ("cuda", "cuda_prefix"):
+            self.block_copier = CudaBlockCopier(
+                self.kv_cache, config.max_num_seqs, use_prefix=config.cow_backend == "cuda_prefix",
+            )
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
@@ -135,6 +145,10 @@ class ModelRunner:
     @torch.inference_mode()
     def copy_blocks(self, copy_tasks: tuple[tuple[int, int, int], ...]):
         """执行 KV Cache 写时复制任务。"""
+        if self.block_copier is not None:
+            self.block_copier.copy_blocks(copy_tasks)
+            return
+
         for src, dst, count in copy_tasks:
             self.kv_cache[:, :, dst, :count].copy_(
                 self.kv_cache[:, :, src, :count]

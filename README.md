@@ -45,6 +45,25 @@
 
 首轮采样复用同一行 logits。原请求保留第一个候选，另外两个分支共享它的 KV。后续写入时，只复制共享尾块中已经写入的部分，完整块继续共享。遇到 EOS 的分支可以单独结束。采样允许重复，`temperature=0` 时各分支采用贪心选择。
 
+写时复制默认使用 `cow_backend="torch"`，逐个任务调用 PyTorch 的 `.copy_()`。另有两种 CUDA 后端，每轮有复制任务时只启动一次复制内核。两者都支持连续的 FP16 和 BF16 缓存，首次使用需要 C++ 编译器、CUDA 头文件和 NVRTC。
+
+| `cow_backend` | 如何分配 CUDA 线程块 |
+|---|---|
+| `cuda` | 用最长任务确定每个任务的线程块数，Z 轴选择任务。短任务中越界的线程直接返回。 |
+| `cuda_prefix` | CPU 分别计算每个任务的线程块数并求前缀和。每个线程块由线程 0 二分查找任务编号，全块通过共享内存读取结果。 |
+
+例如每个线程块能复制 2 个 token 时，长度为 `[3, 5, 4]` 的任务需要 `[2, 3, 2]` 个线程块。前缀和为 `[0, 2, 5, 7]`，前三项和任务一起上传，最后一项决定 Grid X 的大小。这样每层的 K、V 各用 7 个线程块，原方案各用 9 个。前缀和版本增加了任务打包、二分查找和块内同步的开销，实际延迟取决于任务分布。
+
+CUDA 复制器在初始化时选择复制宽度。当缓存首地址按 16 字节对齐，且每个 token 的 KV 头数与头维度的乘积能被 8 整除时，每个线程用 `uint4` 复制 16 字节。其他情况每个线程复制 2 字节。可在同一模型上切换后端对比输出。
+
+```bash
+python example.py --model-path "$MODEL" --n 3 --temperature 0 --cow-backend torch
+python example.py --model-path "$MODEL" --n 3 --temperature 0 --cow-backend cuda
+python example.py --model-path "$MODEL" --n 3 --temperature 0 --cow-backend cuda_prefix
+```
+
+运行 `python tests/test_cuda_kv_copy.py` 检查逐位一致性。用 `python bench_kv_copy.py --rounds 36 --output .cache/kv_copy.csv` 对照六种任务分布。脚本采用 Qwen3-0.6B 的 KV 形状，无需模型权重。计时覆盖单批复制的 CPU 准备、上传、GPU 执行和等待完成，不含编译、预热或模型前向。
+
 ### 跳过中间分块的词表投影和采样
 
 在 RTX 5070 Ti 上用 Qwen3-0.6B 做单请求对照，输入 2,048 个 token，每轮预算 512，贪心生成 1 个 token。

@@ -3,11 +3,12 @@
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from nanovllm.config import Config
 from nanovllm.engine.model_runner import ModelRunner, _graph_batch_sizes
 from nanovllm.engine.scheduler import StepItem, StepPlan
 from nanovllm.engine.sequence import Sequence
@@ -27,6 +28,62 @@ class GraphBucketTest(unittest.TestCase):
         self.assertEqual(_graph_batch_sizes(3), [1, 2, 3])
         self.assertEqual(_graph_batch_sizes(20), [1, 2, 4, 8, 16, 20])
         self.assertEqual(next(bs for bs in _graph_batch_sizes(12) if bs >= 9), 12)
+
+
+class CopyBackendTest(unittest.TestCase):
+    @staticmethod
+    def make_runner(**kwargs):
+        # 用小型 CPU 张量验证初始化和分支选择，不依赖模型权重或 CUDA 编译器。
+        hf = Mock(num_hidden_layers=1, num_key_value_heads=1, head_dim=1,
+                  hidden_size=1, num_attention_heads=1, max_position_embeddings=512,
+                  dtype=torch.float32)
+        with patch("nanovllm.config.AutoConfig.from_pretrained", return_value=hf):
+            config = Config(model=str(Path(__file__).parent), max_num_seqs=4,
+                            gpu_memory_utilization=1.0, **kwargs)
+        runner = ModelRunner.__new__(ModelRunner)
+        runner.config = config
+        runner.world_size = 1
+        runner.block_size = config.kvcache_block_size
+        runner.model = torch.nn.Module()
+        stats = {"allocated_bytes.all.peak": 0, "allocated_bytes.all.current": 0}
+        with (
+            torch.device("cpu"),
+            patch("torch.cuda.mem_get_info", return_value=(8192, 8192)),
+            patch("torch.cuda.memory_stats", return_value=stats),
+        ):
+            runner.allocate_kv_cache()
+        runner.kv_cache.zero_()
+        runner.kv_cache[:, :, 0].fill_(7)
+        return runner
+
+    def test_default_copies_only_prefix_without_cuda_init(self):
+        with patch("nanovllm.engine.model_runner.CudaBlockCopier") as factory:
+            runner = self.make_runner()
+            runner.copy_blocks(((0, 1, 3),))
+            factory.assert_not_called()
+        self.assertIsNone(runner.block_copier)
+        self.assertTrue((runner.kv_cache[:, :, 1, :3] == 7).all())
+        self.assertTrue((runner.kv_cache[:, :, 1, 3:] == 0).all())
+
+    def test_cuda_reuses_copier_without_also_running_torch_loop(self):
+        tasks = ((0, 1, 3), (0, 2, 1))
+        for backend in ("cuda", "cuda_prefix"):
+            with self.subTest(backend=backend), patch("nanovllm.engine.model_runner.CudaBlockCopier") as factory:
+                runner = self.make_runner(cow_backend=backend)
+                for _ in range(2):
+                    runner.copy_blocks(tasks)
+                factory.assert_called_once_with(
+                    runner.kv_cache, runner.config.max_num_seqs, use_prefix=backend == "cuda_prefix",
+                )
+                copy = factory.return_value.copy_blocks
+                self.assertEqual(copy.call_count, 2)
+                copy.assert_called_with(tasks)
+                # 模拟的 CUDA 复制器没有写入，若又执行 PyTorch 循环，目标块会变为 7。
+                self.assertTrue((runner.kv_cache[:, :, 1:] == 0).all())
+
+    def test_unknown_backend_rejected(self):
+        with self.assertRaisesRegex(ValueError, "cow_backend"):
+            self.make_runner(cow_backend="invalid")
 
 
 class ModelRunnerTest(unittest.TestCase):
