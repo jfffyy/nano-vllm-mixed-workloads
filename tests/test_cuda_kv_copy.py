@@ -13,6 +13,7 @@ from nanovllm.config import Config
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence
 from nanovllm.kernels.kv_copy import CudaBlockCopier, _build_block_prefix, _validate_tasks
+from nanovllm.kernels.kv_quant import read_kv_cache, write_kv_cache
 from nanovllm.sampling_params import SamplingParams
 
 
@@ -159,6 +160,72 @@ class CudaPrefixCopyTest(CudaBlockCopyTest):
                     expected[:, :, dst, :count].copy_(expected[:, :, src, :count])
         torch.cuda.current_stream().wait_stream(stream)
         self.assertTrue(torch.equal(cache, expected))
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "需要 NVIDIA GPU")
+class CudaInt8CopyTest(unittest.TestCase):
+    def test_fused_copy_preserves_bits_and_tails(self):
+        # 包括只复制 5 个 token 的情况，以及连续视图的首地址不满足向量对齐的情况。
+        tasks = ((0, 2, 1), (0, 3, 5), (1, 4, 16), (1, 5, 17), (0, 6, 65))
+        for heads, dim, data_offset, scale_offset, width in (
+            (2, 128, 0, 0, 8),
+            (8, 128, 0, 0, 16),
+            (8, 128, 1, 2, 8),
+            (8, 128, 0, 1, 4),
+            (3, 7, 0, 0, 4),
+            (6, 96, 0, 0, 8),   # 一个线程块无法容纳整数个 token
+            (16, 1, 0, 0, 16),  # scale 复制单元数多于 KV 复制单元数
+        ):
+            shape = (2, 2, 7, 65, heads, dim)
+            scale_shape = shape[:-1] + (1,)
+            data = torch.randint(-128, 128, (prod(shape) + data_offset,), device="cuda", dtype=torch.int8)
+            bits = torch.randint(-2**31, 2**31, (prod(scale_shape) + scale_offset,), device="cuda", dtype=torch.int32)
+            expected_data, expected_bits = data.clone(), bits.clone()
+            for t in (expected_data[data_offset:].view(shape), expected_bits[scale_offset:].view(scale_shape)):
+                for src, dst, count in tasks:
+                    t[:, :, dst, :count].copy_(t[:, :, src, :count])
+            for prefix in (False, True):
+                with self.subTest(heads=heads, dim=dim, width=width, prefix=prefix):
+                    actual_data, actual_bits = data.clone(), bits.clone()
+                    cache = actual_data[data_offset:].view(shape)
+                    scales = actual_bits[scale_offset:].view(torch.float32).view(scale_shape)
+                    copier = CudaBlockCopier(cache, len(tasks), use_prefix=prefix, scale_cache=scales)
+                    self.assertEqual(copier._scale_bytes, width)
+                    copier.copy_blocks(tasks)
+                    self.assertTrue(torch.equal(actual_data, expected_data))
+                    self.assertTrue(torch.equal(actual_bits, expected_bits))
+
+    def test_two_heads_copy_then_append_independent_tokens(self):
+        stream = torch.cuda.Stream()
+        with torch.cuda.stream(stream):
+            cache = torch.zeros(2, 1, 2, 8, 2, 128, device="cuda", dtype=torch.int8)
+            scales = torch.zeros_like(cache[..., :1], dtype=torch.float32)
+            copier = CudaBlockCopier(cache, 1, use_prefix=True, scale_cache=scales)
+            k, s = cache[0, 0], scales[0, 0]
+            x = torch.randn(5, 2, 128, device="cuda")
+            write_kv_cache(x, k, s, torch.arange(5, device="cuda"))
+            parent = torch.tensor([0], device="cuda")
+            child = torch.tensor([1], device="cuda")
+            expected = read_kv_cache(k, s, parent, 5)
+            copier.copy_blocks(((0, 1, 5),))
+            new = torch.tensor([2., -40.], device="cuda")[:, None, None].expand(2, 2, 128)
+            write_kv_cache(new, k, s, torch.tensor([5, 13], device="cuda"))
+            for i, table in enumerate((parent, child)):
+                result = read_kv_cache(k, s, table, 6)
+                self.assertTrue(torch.equal(result[:5], expected))
+                self.assertTrue(torch.equal(result[5], new[i].bfloat16()))
+
+    def test_invalid_scale_pool(self):
+        cache = torch.empty(2, 1, 2, 8, 2, 128, device="cuda", dtype=torch.int8)
+        scales = torch.empty((*cache.shape[:-1], 1), device="cuda", dtype=torch.float32)
+        with self.assertRaises(TypeError):
+            CudaBlockCopier(cache, 1, scale_cache=scales.half())
+        alias = cache.view(torch.float32).flatten()[:scales.numel()].view_as(scales)
+        for invalid in (None, alias, scales[..., :1, :], scales.cpu(), scales.requires_grad_()):
+            with self.assertRaises(ValueError):
+                CudaBlockCopier(cache, 1, scale_cache=invalid)
+        with self.assertRaises(ValueError):
+            CudaBlockCopier(cache.half(), 1, scale_cache=scales)
 
 
 if __name__ == "__main__":

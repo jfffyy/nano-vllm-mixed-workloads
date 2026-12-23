@@ -19,13 +19,14 @@ def _check(error: bytes | None) -> None:
 
 
 @cache
-def _load_kernel(device: torch.device, use_vectorized: bool, use_prefix: bool):
+def _load_kernel(device: torch.device, use_vectorized: bool, use_prefix: bool, scale_bytes: int):
     # 调用方已切换到 cache 所在的设备，函数句柄只在这个 CUDA 上下文中使用。
     lib = load_library()
     lib.load_copy_kv.argtypes = [c_char_p, c_char_p, ctypes.POINTER(c_void_p)]
     lib.load_copy_kv.restype = c_char_p
     lib.launch_copy_kv.argtypes = [
-        c_void_p, c_void_p, c_void_p,    # kernel, cache, tasks
+        c_void_p, c_void_p, c_void_p, c_void_p,  # kernel, cache, scales, tasks
+        c_int,                           # scale_units_per_token
         c_int, c_int, c_int,             # block_size, units_per_token, num_blocks
         c_int, c_int, c_int,             # max_count, num_layers, num_tasks
         c_int, c_int, c_void_p,          # prefix_blocks, threads, stream
@@ -36,6 +37,7 @@ def _load_kernel(device: torch.device, use_vectorized: bool, use_prefix: bool):
     arch = f"--gpu-architecture=sm_{major}{minor}".encode()
     source = Path(__file__).with_suffix(".cu").read_bytes()
     # 按设备、复制宽度和任务布局分别编译与缓存。
+    source = f"#define KV_COPY_SCALE_BYTES {scale_bytes}\n".encode() + source
     if use_vectorized:
         source = b"#define KV_COPY_VEC16\n" + source
     if use_prefix:
@@ -79,14 +81,39 @@ def _build_block_prefix(tasks: CopyTasks, units_per_token: int) -> list[int]:
     return prefix
 
 
-class CudaBlockCopier:
-    """每个推理进程为自己的 KV Cache 创建一个实例，在模型前向前调用。"""
+def _scale_copy_bytes(kv_cache: torch.Tensor, scale_cache: torch.Tensor | None) -> int:
+    """按 FP32 scale 的首地址和每个 token 的字节数选择复制宽度。"""
+    if kv_cache.dtype != torch.int8:
+        if scale_cache is not None:
+            raise ValueError("只有 INT8 KV Cache 需要 scale 池")
+        return 0
+    if scale_cache is None or scale_cache.shape != kv_cache.shape[:-1] + (1,):
+        raise ValueError("INT8 KV Cache 需要同布局、最后一维为 1 的 scale 池")
+    if scale_cache.dtype != torch.float32:
+        raise TypeError("scale 池必须为 FP32")
+    if scale_cache.device != kv_cache.device or not scale_cache.is_contiguous() or scale_cache.requires_grad:
+        raise ValueError("scale 池必须连续、不参与梯度计算，且与 KV Cache 在同一设备上")
+    start, scale_start = kv_cache.data_ptr(), scale_cache.data_ptr()
+    if start < scale_start + scale_cache.nbytes and scale_start < start + kv_cache.nbytes:
+        raise ValueError("INT8 数据池和 scale 池不能重叠")
+    token_bytes = scale_cache.size(-2) * scale_cache.element_size()
+    for width in (16, 8, 4):
+        if scale_start % width == 0 and token_bytes % width == 0:
+            return width
+    raise ValueError("scale 池的首地址必须按 4 字节对齐")
 
-    def __init__(self, kv_cache: torch.Tensor, max_num_seqs: int, *, use_prefix: bool = False):
+
+class CudaBlockCopier:
+    """批量复制各层的 K/V 前缀。INT8 数据和对应的 FP32 scale 在同一内核中复制。"""
+
+    def __init__(
+        self, kv_cache: torch.Tensor, max_num_seqs: int, *,
+        use_prefix: bool = False, scale_cache: torch.Tensor | None = None,
+    ):
         if not kv_cache.is_cuda or not kv_cache.is_contiguous() or kv_cache.requires_grad:
             raise ValueError("需要连续且不参与梯度计算的 CUDA KV Cache")
-        if kv_cache.dtype not in (torch.float16, torch.bfloat16):
-            raise TypeError("KV Cache 仅支持 FP16 和 BF16")
+        if kv_cache.dtype not in (torch.float16, torch.bfloat16, torch.int8):
+            raise TypeError("KV Cache 仅支持 FP16、BF16 和 INT8")
         if kv_cache.ndim != 6 or kv_cache.size(0) != 2 or kv_cache.numel() == 0:
             raise ValueError("KV Cache 形状应为 [2, layers, blocks, block_size, heads, head_dim]")
         _, layers, blocks, block_size, heads, head_dim = kv_cache.shape
@@ -99,14 +126,20 @@ class CudaBlockCopier:
             raise ValueError("任务容量超出 Grid Z 的范围")
 
         self._cache = kv_cache
+        self._scale_cache = scale_cache
+        self._scale_bytes = _scale_copy_bytes(kv_cache, scale_cache)
+        self._scale_units_per_token = heads * 4 // self._scale_bytes if self._scale_bytes else 0
         self._capacity = max_num_seqs
         self._use_prefix = use_prefix
-        # 绑定的缓存布局固定。每个 token 由整数个 uint4 组成时，所有块起点都保持对齐。
-        self._use_vectorized = kv_cache.data_ptr() % 16 == 0 and token_size % 8 == 0
-        self._units_per_token = token_size // 8 if self._use_vectorized else token_size
+        # 一个 uint4 可容纳 16 个 INT8 或 8 个 FP16/BF16 元素。
+        token_bytes = token_size * kv_cache.element_size()
+        self._use_vectorized = kv_cache.data_ptr() % 16 == 0 and token_bytes % 16 == 0
+        self._units_per_token = token_bytes // 16 if self._use_vectorized else token_size
         self._buffers: dict[int, torch.Tensor] = {}
         with torch.cuda.device(kv_cache.device):
-            self._launch_units, self._kernel = _load_kernel(kv_cache.device, self._use_vectorized, use_prefix)
+            self._launch_units, self._kernel = _load_kernel(
+                kv_cache.device, self._use_vectorized, use_prefix, self._scale_bytes,
+            )
             self._task_buffer(torch.cuda.current_stream())
 
     def _task_buffer(self, stream: torch.cuda.Stream) -> torch.Tensor:
@@ -143,10 +176,15 @@ class CudaBlockCopier:
             tasks = self._task_buffer(stream)[:len(copy_tasks)]
             tasks.copy_(host, non_blocking=True)
 
-            # 传入 PyTorch 已持有的两个显存地址和当前流，不在 C++ 里申请或释放它们。
+            # 原始指针交给 CUDA 驱动，两个缓存池都要在当前流执行完成前保持有效。
             kv_cache.record_stream(stream)
+            scale_ptr = None
+            if self._scale_cache is not None:
+                self._scale_cache.record_stream(stream)
+                scale_ptr = self._scale_cache.data_ptr()
             _check(self._launch_units(
-                self._kernel, kv_cache.data_ptr(), tasks.data_ptr(),
+                self._kernel, kv_cache.data_ptr(), scale_ptr, tasks.data_ptr(),
+                self._scale_units_per_token,
                 block_size, self._units_per_token, blocks,
                 max_count, layers, len(copy_tasks), prefix_blocks, _THREADS_PER_BLOCK, stream.cuda_stream,
             ))

@@ -26,17 +26,38 @@ __device__ int find_task(const CopyTask* tasks, int num_tasks, int x) {
 static_assert(sizeof(CopyTask) == 12, "CopyTask must match three int32 values");
 #endif
 
-// 只搬运原始位。uint4 一次复制 8 个 FP16/BF16 元素，标量版本一次复制 1 个。
+// 只搬运原始位。INT8 总是带有配套的 scale 池，标量回退时每次复制 1 字节。
 #ifdef KV_COPY_VEC16
 using CopyUnit = uint4;
+#elif KV_COPY_SCALE_BYTES
+using CopyUnit = unsigned char;
 #else
 using CopyUnit = unsigned short;
 #endif
 
-// cache 展平为 [2 * num_layers, num_blocks, block_size, units_per_token]。
+#if KV_COPY_SCALE_BYTES == 16
+using ScaleUnit = uint4;
+#elif KV_COPY_SCALE_BYTES == 8
+using ScaleUnit = uint2;
+#else
+using ScaleUnit = unsigned int;
+#endif
+
+// 两个池的物理块号相同，步幅分别用各自的复制单元计算。
+template <typename Unit>
+__device__ __forceinline__ void copy_unit(
+    Unit* pool, const CopyTask& task, int num_blocks, int block_size,
+    int units_per_token, long long idx
+) {
+    long long block_stride = 1LL * block_size * units_per_token;
+    auto layer = pool + blockIdx.y * (num_blocks * block_stride);
+    layer[task.dst * block_stride + idx] = layer[task.src * block_stride + idx];
+}
+
 extern "C" __global__ void copy_kv(
     CopyUnit* cache, const CopyTask* tasks,
-    int block_size, int units_per_token, int num_blocks, int num_tasks
+    int block_size, int units_per_token, int num_blocks, int num_tasks,
+    ScaleUnit* scales, int scale_units_per_token, int scale_units_per_block
 ) {
 #ifdef KV_COPY_PREFIX
     // 一个线程查找任务，整个线程块共享结果。越界退出必须放在同步之后。
@@ -51,20 +72,18 @@ extern "C" __global__ void copy_kv(
     CopyTask task = tasks[blockIdx.z];
     int local_block = blockIdx.x;
 #endif
-    int src = task.src;
-    int dst = task.dst;
-    int count = task.count;
-
-    // 两种 Grid 都从当前任务的首个复制单元开始计数。
+    // 分别判断两个池的边界，不能因为某线程没有 KV 数据就跳过它的 scale。
     int tid = local_block * blockDim.x + threadIdx.x;
-    if (tid >= count * units_per_token) return;
+    if (tid < task.count * units_per_token)
+        copy_unit(cache, task, num_blocks, block_size, units_per_token, tid);
 
-    // 偏移量和线程下标都以 CopyUnit 为单位。
-    long long block_stride = 1LL * block_size * units_per_token;
-    long long layer_stride = 1LL * num_blocks * block_stride;
-    auto layer_ptr = cache + blockIdx.y * layer_stride;
-    const CopyUnit* src_ptr = layer_ptr + src * block_stride;
-    CopyUnit* dst_ptr = layer_ptr + dst * block_stride;
-
-    dst_ptr[tid] = src_ptr[tid];
+#if KV_COPY_SCALE_BYTES
+    // 例如 2 个 KV 头时，每个 token 的两个 FP32 scale 用一个 uint2 复制。
+    long long first = 1LL * local_block * scale_units_per_block;
+    for (int i = threadIdx.x; i < scale_units_per_block; i += blockDim.x) {
+        long long idx = first + i;
+        if (idx < task.count * scale_units_per_token)
+            copy_unit(scales, task, num_blocks, block_size, scale_units_per_token, idx);
+    }
+#endif
 }

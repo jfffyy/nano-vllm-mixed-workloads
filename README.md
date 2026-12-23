@@ -54,7 +54,7 @@
 
 例如每个线程块能复制 2 个 token 时，长度为 `[3, 5, 4]` 的任务需要 `[2, 3, 2]` 个线程块。前缀和为 `[0, 2, 5, 7]`，前三项和任务一起上传，最后一项决定 Grid X 的大小。这样每层的 K、V 各用 7 个线程块，原方案各用 9 个。前缀和版本增加了任务打包、二分查找和块内同步的开销，实际延迟取决于任务分布。
 
-CUDA 复制器在初始化时选择复制宽度。当缓存首地址按 16 字节对齐，且每个 token 的 KV 头数与头维度的乘积能被 8 整除时，每个线程用 `uint4` 复制 16 字节。其他情况每个线程复制 2 字节。可在同一模型上切换后端对比输出。
+CUDA 复制器在初始化时选择复制宽度。对于 FP16 和 BF16，当缓存首地址按 16 字节对齐，且每个 token 的 KV 头数与头维度的乘积能被 8 整除时，每个线程用 `uint4` 复制 16 字节。其他情况每个线程复制 2 字节。可在同一模型上切换后端对比输出。
 
 ```bash
 python example.py --model-path "$MODEL" --n 3 --temperature 0 --cow-backend torch
@@ -63,6 +63,12 @@ python example.py --model-path "$MODEL" --n 3 --temperature 0 --cow-backend cuda
 ```
 
 运行 `python tests/test_cuda_kv_copy.py` 检查逐位一致性。用 `python bench_kv_copy.py --rounds 36 --output .cache/kv_copy.csv` 对照六种任务分布。脚本采用 Qwen3-0.6B 的 KV 形状，无需模型权重。计时覆盖单批复制的 CPU 准备、上传、GPU 执行和等待完成，不含编译、预热或模型前向。
+
+#### INT8 分页缓存与写时复制原型
+
+[分页读写](nanovllm/kernels/kv_quant.py)为每层、每个 token 的每个 K/V 头单独保存一个 FP32 scale。调用 `CudaBlockCopier(int8_cache, max_num_seqs, scale_cache=scales, use_prefix=True)` 后，`copy_blocks(tasks)` 在一次内核启动中复制 INT8 数据和对应的 scale。两池形状分别为 `[2, L, P, B, H, D]` 和 `[2, L, P, B, H, 1]`。复制器按 scale 首地址和每个 token 的字节数选择 16、8 或 4 字节的复制宽度。例如每卡 2 个 KV 头、地址按 8 字节对齐时，一个 `uint2` 恰好复制一个 token 的两个 scale，无需补齐。
+
+运行 `python tests/test_kv_quant.py` 验证分页读写，运行 `python tests/test_cuda_kv_copy.py` 验证复制后的前缀与独立追加。当前 INT8 原型独立于模型前向，切换 `cow_backend` 不会启用 INT8 推理。
 
 ### 跳过中间分块的词表投影和采样
 

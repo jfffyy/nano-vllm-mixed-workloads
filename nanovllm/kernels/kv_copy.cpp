@@ -55,9 +55,9 @@ extern "C" const char* load_copy_kv(const char* source, const char* arch, CUfunc
     }
 }
 
-// Python 调用这个 CPU 函数。cache 和 tasks 的显存都由 PyTorch 管理。
+// Python 调用这个 CPU 函数。缓存池和 tasks 的显存都由 PyTorch 管理。
 extern "C" const char* launch_copy_kv(
-    CUfunction fn, void* cache, const void* tasks,
+    CUfunction fn, void* cache, void* scales, const void* tasks, int scale_units_per_token,
     int block_size, int units_per_token, int num_blocks,
     int max_count, int num_layers, int num_tasks,
     int prefix_blocks, int threads, CUstream stream
@@ -67,8 +67,12 @@ extern "C" const char* launch_copy_kv(
         : (1LL * max_count * units_per_token + threads - 1) / threads;
     const int grid_y = 2 * num_layers;
     const int grid_z = prefix_blocks > 0 ? 1 : num_tasks;
+    // 每个线程块分担一段连续的 scale。向上取整保证整批线程块能覆盖所有 scale。
+    int scale_units_per_block =
+        (1LL * threads * scale_units_per_token + units_per_token - 1) / units_per_token;
     // 驱动从各参数的地址读取参数值，顺序与 copy_kv 的形参一致。
-    void* args[] = {&cache, &tasks, &block_size, &units_per_token, &num_blocks, &num_tasks};
+    void* args[] = {&cache, &tasks, &block_size, &units_per_token, &num_blocks, &num_tasks,
+                    &scales, &scale_units_per_token, &scale_units_per_block};
     return driver_error(cuLaunchKernel(fn, grid_x, grid_y, grid_z, threads, 1, 1,
                                        0, stream, args, nullptr));
 }
