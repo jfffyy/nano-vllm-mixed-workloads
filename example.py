@@ -9,7 +9,7 @@ def main(args):
     path = os.path.expanduser(args.model_path)
     tokenizer = AutoTokenizer.from_pretrained(path)
     llm = LLM(
-        path, enforce_eager=args.enforce_eager,
+        path, enforce_eager=args.enforce_eager, kv_cache_dtype=args.kv_cache_dtype,
         tensor_parallel_size=args.tensor_parallel_size, cow_backend=args.cow_backend,
     )
 
@@ -48,6 +48,7 @@ if __name__ == "__main__":
     parser.add_argument("--model-path", type=str, default="/mnt/d/sdxx/models/Qwen3-0.6B/")
     parser.add_argument("--tensor-parallel-size", "--tp", type=int, default=1)
     parser.add_argument("--enforce-eager", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--kv-cache-dtype", choices=("auto", "int8"), default="auto")
     parser.add_argument("--temperature", type=float, default=0.6)
     parser.add_argument("--top-k", type=int, default=-1)
     parser.add_argument("--top-p", type=float, default=1.0)

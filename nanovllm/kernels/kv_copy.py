@@ -1,13 +1,12 @@
 """在 PyTorch 当前 CUDA 流中批量执行 KV Cache 写时复制。"""
 
-import ctypes
 from ctypes import c_char_p, c_int, c_void_p
 from functools import cache
 from pathlib import Path
 
 import torch
 
-from ._build import load_library
+from ._build import load_kernels
 
 CopyTasks = tuple[tuple[int, int, int], ...]
 _THREADS_PER_BLOCK = 256
@@ -21,9 +20,14 @@ def _check(error: bytes | None) -> None:
 @cache
 def _load_kernel(device: torch.device, use_vectorized: bool, use_prefix: bool, scale_bytes: int):
     # 调用方已切换到 cache 所在的设备，函数句柄只在这个 CUDA 上下文中使用。
-    lib = load_library()
-    lib.load_copy_kv.argtypes = [c_char_p, c_char_p, ctypes.POINTER(c_void_p)]
-    lib.load_copy_kv.restype = c_char_p
+    defines = f"#define KV_COPY_SCALE_BYTES {scale_bytes}\n".encode()
+    if use_vectorized:
+        defines += b"#define KV_COPY_VEC16\n"
+    if use_prefix:
+        defines += b"#define KV_COPY_PREFIX\n"
+    lib, (kernel,) = load_kernels(
+        Path(__file__).with_suffix(".cu"), torch.cuda.get_device_capability(device), ("copy_kv",), defines,
+    )
     lib.launch_copy_kv.argtypes = [
         c_void_p, c_void_p, c_void_p, c_void_p,  # kernel, cache, scales, tasks
         c_int,                           # scale_units_per_token
@@ -33,17 +37,6 @@ def _load_kernel(device: torch.device, use_vectorized: bool, use_prefix: bool, s
     ]
     lib.launch_copy_kv.restype = c_char_p
 
-    major, minor = torch.cuda.get_device_capability(device)
-    arch = f"--gpu-architecture=sm_{major}{minor}".encode()
-    source = Path(__file__).with_suffix(".cu").read_bytes()
-    # 按设备、复制宽度和任务布局分别编译与缓存。
-    source = f"#define KV_COPY_SCALE_BYTES {scale_bytes}\n".encode() + source
-    if use_vectorized:
-        source = b"#define KV_COPY_VEC16\n" + source
-    if use_prefix:
-        source = b"#define KV_COPY_PREFIX\n" + source
-    kernel = c_void_p()
-    _check(lib.load_copy_kv(source, arch, ctypes.byref(kernel)))
     return lib.launch_copy_kv, kernel
 
 

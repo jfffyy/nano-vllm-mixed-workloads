@@ -12,6 +12,8 @@ from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, get_context, reset_context
 from nanovllm.utils.loader import load_model
 from nanovllm.engine.scheduler import StepPlan
+from nanovllm.kernels.kv_attention import SPLIT_SIZES
+from nanovllm.kernels.kv_batch import Int8DecodeBatch
 from nanovllm.kernels.kv_copy import CudaBlockCopier
 
 
@@ -23,7 +25,31 @@ def _graph_batch_sizes(max_bs: int) -> list[int]:
     return sizes
 
 
+def _compact_pages(seqs: list[Sequence], block_size: int) -> tuple[list[list[int]], list[list[int]]]:
+    """仅收集本轮有效页。共享前缀只还原一次，预分配但未写入的页不参与。"""
+    indices: dict[int, int] = {}
+    pages: list[list[int]] = []
+    tables: list[list[int]] = []
+    for seq in seqs:
+        length = seq.num_cached_tokens + seq.num_scheduled_tokens
+        row = []
+        for i in range((length + block_size - 1) // block_size):
+            physical = seq.block_table[i]
+            valid = min(block_size, length - i * block_size)
+            if physical not in indices:
+                indices[physical] = len(pages)
+                pages.append([physical, valid])
+            index = indices[physical]
+            pages[index][1] = max(pages[index][1], valid)
+            row.append(index)
+        tables.append(row)
+    width = max(map(len, tables))
+    return pages, [row + [-1] * (width - len(row)) for row in tables]
+
+
 class ModelRunner:
+    # 预热期间还没有分配缓存。
+    int8_batch: Int8DecodeBatch | None = None
 
     def __init__(self, config: Config, rank: int, event: Event | list[Event]):
         self.config = config
@@ -122,24 +148,55 @@ class ModelRunner:
         current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
         num_kv_heads = hf_config.num_key_value_heads // self.world_size
         head_dim = getattr(hf_config, "head_dim", None) or (hf_config.hidden_size // hf_config.num_attention_heads)
-        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_dim * hf_config.dtype.itemsize
-        config.num_kvcache_blocks = int(total * config.gpu_memory_utilization - used - peak + current) // block_bytes
-        assert config.num_kvcache_blocks > 0
-        self.kv_cache = torch.empty(
-            2, hf_config.num_hidden_layers, config.num_kvcache_blocks,
-            self.block_size, num_kv_heads, head_dim
-        )
+        int8 = config.kv_cache_dtype == "int8"
+        dtype = torch.int8 if int8 else hf_config.dtype
+        # 每个 K/V 头的 INT8 向量之外还有一个 FP32 scale。
+        head_bytes = head_dim * dtype.itemsize + (4 if int8 else 0)
+        block_bytes = 2 * hf_config.num_hidden_layers * self.block_size * num_kv_heads * head_bytes
+        budget = int(total * config.gpu_memory_utilization - used - peak + current)
+        scratch_per_block = 0
+        if int8:
+            q_heads = hf_config.num_attention_heads // self.world_size
+            batch_size = min(config.max_num_seqs, config.max_num_batched_tokens)
+            min_split = min(SPLIT_SIZES)
+            capacity = min(65535, batch_size * ((config.max_model_len + min_split - 1) // min_split))
+            # 每段有两列任务表和三列更新缓冲。每个请求另有三列元数据和一列槽位映射。
+            table_bytes = (capacity * (2 + 3) + batch_size * 4) * torch.int32.itemsize
+            # 一层的分段输出、最大分数与归一化分母，以及 Prefill 的临时 BF16 页。
+            workspace_bytes = capacity * q_heads * (head_dim + 2) * torch.float32.itemsize
+            budget -= table_bytes + workspace_bytes
+            scratch_per_block = 2 * self.block_size * num_kv_heads * head_dim * torch.bfloat16.itemsize
+        available = budget // (block_bytes + scratch_per_block)
+        if self.world_size > 1:
+            # 同一份物理块表会发到所有卡，块号必须在每张卡的池内都有效。
+            limit = torch.tensor(available, dtype=torch.int64, device="cuda")
+            dist.all_reduce(limit, op=dist.ReduceOp.MIN)
+            available = int(limit.item())
+        if config.num_kvcache_blocks < 0:
+            config.num_kvcache_blocks = available
+        if not 1 <= config.num_kvcache_blocks <= available:
+            raise RuntimeError(f"KV Cache 显存预算不足，可用块数为 {max(available, 0)}")
+        if int8:
+            self.int8_batch = Int8DecodeBatch(capacity, kv_heads=num_kv_heads, group_size=q_heads // num_kv_heads)
+        shape = (2, hf_config.num_hidden_layers, config.num_kvcache_blocks, self.block_size, num_kv_heads)
+        self.kv_cache = torch.empty((*shape, head_dim), dtype=dtype)
+        self.kv_scales = torch.empty((*shape, 1), dtype=torch.float32) if int8 else None
         # 只有选择 CUDA 后端时才编译内核并预分配任务缓冲区。
         self.block_copier = None
         if config.cow_backend in ("cuda", "cuda_prefix"):
+            options = {"scale_cache": self.kv_scales} if int8 else {}
             self.block_copier = CudaBlockCopier(
-                self.kv_cache, config.max_num_seqs, use_prefix=config.cow_backend == "cuda_prefix",
+                self.kv_cache, config.max_num_seqs, use_prefix=config.cow_backend == "cuda_prefix", **options,
             )
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
                 module.k_cache = self.kv_cache[0, layer_id]
                 module.v_cache = self.kv_cache[1, layer_id]
+                if self.kv_scales is not None:
+                    module.k_scale = self.kv_scales[0, layer_id]
+                    module.v_scale = self.kv_scales[1, layer_id]
+                    module.int8_batch = self.int8_batch
                 layer_id += 1
 
     @torch.inference_mode()
@@ -153,6 +210,8 @@ class ModelRunner:
             self.kv_cache[:, :, dst, :count].copy_(
                 self.kv_cache[:, :, src, :count]
             )
+            if self.kv_scales is not None:
+                self.kv_scales[:, :, dst, :count].copy_(self.kv_scales[:, :, src, :count])
 
     def prepare_block_tables(self, seqs: list[Sequence]):
         max_len = max(len(seq.block_table) for seq in seqs)
@@ -174,7 +233,12 @@ class ModelRunner:
             seqlen_q = seq.num_scheduled_tokens
             end = start + seqlen_q
             seqlen_k = end
-            input_ids.extend(seq[start:end])
+            if seq.token_ids:
+                input_ids.extend(seq[start:end])
+            else:
+                # 混合批次中的 Decode 在其他 rank 上仅反序列化了最后一个 token。
+                assert seqlen_q == 1 and end == len(seq)
+                input_ids.append(seq.last_token)
             positions.extend(range(start, end))
             cu_seqlens_q.append(cu_seqlens_q[-1] + seqlen_q)
             cu_seqlens_k.append(cu_seqlens_k[-1] + seqlen_k)
@@ -193,7 +257,12 @@ class ModelRunner:
                 else:
                     slot_end = seq.block_table[i] * self.block_size + end - i * self.block_size
                 slot_mapping.extend(range(slot_start, slot_end))
-        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache
+        int8_pages = None
+        if cu_seqlens_k[-1] > cu_seqlens_q[-1] and self.int8_batch is not None:
+            pages, tables = _compact_pages(seqs, self.block_size)
+            int8_pages = torch.tensor(pages, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+            block_tables = torch.tensor(tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True)
+        elif cu_seqlens_k[-1] > cu_seqlens_q[-1]:    # prefix cache
             block_tables = self.prepare_block_tables(seqs)
         input_ids = torch.tensor(input_ids, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
         positions = torch.tensor(positions, dtype=torch.int64, pin_memory=True).cuda(non_blocking=True)
@@ -205,7 +274,7 @@ class ModelRunner:
             sample_token_indices = torch.tensor(token_indices, dtype=torch.long, pin_memory=True).cuda(non_blocking=True)
         set_context(
             True, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, slot_mapping,
-            block_tables=block_tables, sample_token_indices=sample_token_indices,
+            block_tables=block_tables, sample_token_indices=sample_token_indices, int8_pages=int8_pages,
         )
         return input_ids, positions
 
@@ -276,6 +345,9 @@ class ModelRunner:
 
         # 判断本轮是否包含 Prefill
         is_prefill = plan.prefill_tokens > 0
+        if not is_prefill and self.int8_batch is not None:
+            # 每个 rank 都收到了同一份计划。只准备一次，全模型各层复用。
+            self.int8_batch.prepare([item.seq_id for item in plan.items], [len(seq) for seq in seqs])
 
         # 获取需要采样的请求及对应位置
         seq_indices, token_indices = plan.get_sample_indices()

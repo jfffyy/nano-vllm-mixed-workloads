@@ -4,6 +4,7 @@ import triton
 import triton.language as tl
 
 from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
+from nanovllm.kernels.kv_cache_int8 import store_int8_kv, unpack_int8_pages
 from nanovllm.utils.context import get_context
 
 
@@ -59,15 +60,27 @@ class Attention(nn.Module):
         self.scale = scale
         self.num_kv_heads = num_kv_heads
         self.k_cache = self.v_cache = torch.tensor([])
+        self.k_scale = self.v_scale = None
+        self.int8_batch = None
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
         context = get_context()
         k_cache, v_cache = self.k_cache, self.v_cache
-        if k_cache.numel() and v_cache.numel():
+        if self.int8_batch is not None:
+            store_int8_kv(k, v, k_cache, v_cache, self.k_scale, self.v_scale, context.slot_mapping)
+            if not context.is_prefill:
+                out = self.int8_batch.run(
+                    q.contiguous(), k_cache, v_cache, self.k_scale, self.v_scale, context.block_tables,
+                    softmax_scale=self.scale, check_table=False,
+                )
+                return out.unsqueeze(1)
+        elif k_cache.numel() and v_cache.numel():
             # 同批复用要求在同一 CUDA 流中先写完整批的 KV，再按块表读取。
             store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
         if context.is_prefill:
-            if context.block_tables is not None:    # prefix cache
+            if context.int8_pages is not None:
+                k, v = unpack_int8_pages(k_cache, v_cache, self.k_scale, self.v_scale, context.int8_pages)
+            elif context.block_tables is not None:    # prefix cache
                 k, v = k_cache, v_cache
             o = flash_attn_varlen_func(q, k, v,
                                        max_seqlen_q=context.max_seqlen_q, cu_seqlens_q=context.cu_seqlens_q,

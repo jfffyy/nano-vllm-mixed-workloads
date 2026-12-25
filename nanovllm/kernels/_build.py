@@ -31,7 +31,7 @@ def _cuda_paths() -> tuple[Path, Path, Path]:
 
 @cache
 def load_library() -> ctypes.CDLL:
-    source = Path(__file__).with_name("kv_copy.cpp")
+    source = Path(__file__).with_name("cuda_kernels.cpp")
     driver_include, rtc_include, nvrtc = _cuda_paths()
     compiler = os.environ.get("CXX", "g++")
     flags = [
@@ -42,7 +42,7 @@ def load_library() -> ctypes.CDLL:
     key = hashlib.sha256(source.read_bytes() + repr((compiler, flags)).encode()).hexdigest()[:16]
     root = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "nanovllm"
     root.mkdir(parents=True, exist_ok=True)
-    library = root / f"kv_copy_{key}.so"
+    library = root / f"cuda_kernels_{key}.so"
     if not library.exists():
         # 不同推理进程可同时初始化，避免另一个进程加载未写完的文件。
         with tempfile.TemporaryDirectory(dir=root) as tmp:
@@ -50,3 +50,22 @@ def load_library() -> ctypes.CDLL:
             subprocess.run([compiler, str(source), *flags, "-o", str(output)], check=True)
             output.replace(library)
     return ctypes.CDLL(str(library))
+
+
+def load_kernels(path: Path, capability: tuple[int, int], names: tuple[str, ...], defines: bytes = b""):
+    """调用方按设备和编译参数缓存句柄，模块随 PyTorch 的 CUDA 上下文释放。"""
+    char_p, void_p = ctypes.c_char_p, ctypes.c_void_p
+    lib = load_library()
+    lib.load_kernels.argtypes = [
+        char_p, char_p, char_p, char_p, ctypes.c_int, ctypes.POINTER(char_p), ctypes.POINTER(void_p),
+    ]
+    lib.load_kernels.restype = char_p
+    arch = f"--gpu-architecture=sm_{capability[0]}{capability[1]}".encode()
+    include = f"--include-path={_cuda_paths()[0]}".encode()
+    symbols = (char_p * len(names))(*(name.encode() for name in names))
+    handles = (void_p * len(names))()
+    error = lib.load_kernels(defines + path.read_bytes(), path.name.encode(), arch, include,
+                             len(names), symbols, handles)
+    if error is not None:
+        raise RuntimeError(f"{path.name} 编译或加载失败\n" + error.decode(errors="replace"))
+    return lib, tuple(handles)
